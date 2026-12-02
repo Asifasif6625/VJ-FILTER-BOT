@@ -896,44 +896,34 @@ async def load_distribution_channel_cache():
 
 
 async def set_super_filter_enabled(enabled: bool):
-    """Save or update super filter enabled status in DB and memory cache."""
-    val = bool(enabled)
+    """Super Filter is permanently enabled."""
     await settings_col.update_one(
         {"_id": "super_filter_enabled"},
-        {"$set": {"enabled": val}},
+        {"$set": {"enabled": True}},
         upsert=True
     )
     try:
         from utils import temp
-        temp.SUPER_FILTER_ENABLED = val
+        temp.SUPER_FILTER_ENABLED = True
     except Exception:
         pass
-    return val
+    return True
 
 
 async def is_super_filter_enabled() -> bool:
-    """Retrieve super filter enabled state (default True)."""
+    """Super Filter is always enabled."""
     try:
         from utils import temp
-        if hasattr(temp, "SUPER_FILTER_ENABLED") and temp.SUPER_FILTER_ENABLED is not None:
-            return bool(temp.SUPER_FILTER_ENABLED)
+        temp.SUPER_FILTER_ENABLED = True
     except Exception:
         pass
-
-    doc = await settings_col.find_one({"_id": "super_filter_enabled"})
-    val = doc.get("enabled", True) if doc else True
-    try:
-        from utils import temp
-        temp.SUPER_FILTER_ENABLED = bool(val)
-    except Exception:
-        pass
-    return bool(val)
+    return True
 
 
 async def load_super_filter_cache():
-    """Preload super filter state into memory cache at startup."""
+    """Ensure super filter cache is enabled at startup."""
     try:
-        await is_super_filter_enabled()
+        await set_super_filter_enabled(True)
     except Exception as e:
         logger.warning(f"Failed to load super filter cache: {e}")
 
@@ -1101,9 +1091,12 @@ async def schedule_delayed_filter_announcement(filter_type: str, filter_id: str,
     now = time.time()
 
     if key in temp.PENDING_ANNOUNCEMENTS:
-        temp.PENDING_ANNOUNCEMENTS[key]["last_file_time"] = now
-        logger.info(f"[ANNOUNCEMENT DEBOUNCE] Updated last_file_time for {key} (delay={delay}s)")
-        return
+        existing_task = temp.PENDING_ANNOUNCEMENTS[key].get("task")
+        if existing_task and not existing_task.done():
+            temp.PENDING_ANNOUNCEMENTS[key]["last_file_time"] = now
+            logger.info(f"[ANNOUNCEMENT DEBOUNCE] Updated last_file_time for {key} (delay={delay}s)")
+            return
+        temp.PENDING_ANNOUNCEMENTS.pop(key, None)
 
     temp.PENDING_ANNOUNCEMENTS[key] = {
         "last_file_time": now,
@@ -1142,10 +1135,13 @@ async def schedule_delayed_filter_announcement(filter_type: str, filter_id: str,
 
             # Dispatch announcement
             from utils import get_active_delivery_bot
-            deliv_bot = get_active_delivery_bot() or getattr(temp, "BOT", None)
+            deliv_bot = getattr(temp, "BOT", None) or get_active_delivery_bot()
             from plugins.series import announce_filter_created
-            await announce_filter_created(client=deliv_bot, filter_type=filter_type, filter_id=str(filter_id), force=True)
-            logger.info(f"[ANNOUNCEMENT DEBOUNCE DISPATCHED] Successfully announced {key}")
+            sent_ok = await announce_filter_created(client=deliv_bot, filter_type=filter_type, filter_id=str(filter_id), force=True)
+            if sent_ok:
+                logger.info(f"[ANNOUNCEMENT DEBOUNCE DISPATCHED] Successfully announced {key}")
+            else:
+                logger.warning(f"[ANNOUNCEMENT DEBOUNCE FAILED] Failed to announce {key}")
         except Exception as e:
             logger.error(f"[ANNOUNCEMENT DEBOUNCE ERROR] {key}: {e}", exc_info=True)
         finally:
@@ -1780,6 +1776,7 @@ async def create_super_movie(data: dict) -> str:
         "generated_aliases": gen_aliases,
         "search_aliases": search_aliases,
         "created_by": data.get("created_by"),
+        "announcement_sent": False,
         "coming_soon": is_cs,
         "created_at": datetime.utcnow(),
         "updated_at": datetime.utcnow(),
@@ -2552,12 +2549,6 @@ async def sync_movie_filter_for_files(file_docs, *, trigger="file_add"):
                         f"expected={total_files}\n"
                         f"found={len(v_fids)}"
                     )
-
-            if new_fids:
-                try:
-                    await schedule_delayed_filter_announcement(filter_type="movie", filter_id=str(mid), delay=60)
-                except Exception as de:
-                    logger.debug(f"[DELAYED MOVIE ANNOUNCEMENT ERROR] {de}")
         except Exception as e:
             logger.error(
                 f"[AUTO MOVIE FILTER SYNC ERROR]\n"
@@ -2705,11 +2696,6 @@ async def sync_series_filter_for_files(file_docs, *, trigger="file_add"):
 
                 if update_fields:
                     await series_col.update_one({"_id": ObjectId(series_id)}, update_fields)
-
-                try:
-                    await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=60)
-                except Exception as de:
-                    logger.debug(f"[DELAYED SERIES ANNOUNCEMENT ERROR] {de}")
                 break
         except Exception as e:
             logger.error(f"[AUTO SERIES FILTER SYNC ERROR] {e}", exc_info=True)
