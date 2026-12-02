@@ -927,6 +927,49 @@ async def load_super_filter_cache():
     except Exception as e:
         logger.warning(f"Failed to load super filter cache: {e}")
 
+
+async def set_group_ephemeral_mode(enabled: bool) -> bool:
+    """Save or update group ephemeral ('Only visible to you') mode in DB and cache."""
+    val = bool(enabled)
+    await settings_col.update_one(
+        {"_id": "group_ephemeral_mode"},
+        {"$set": {"enabled": val}},
+        upsert=True
+    )
+    try:
+        from utils import temp
+        temp.GROUP_EPHEMERAL_MODE = val
+    except Exception:
+        pass
+    return val
+
+
+async def is_group_ephemeral_mode() -> bool:
+    """Return whether Super Filter group ephemeral ('Only visible to you') mode is enabled."""
+    try:
+        from utils import temp
+        if hasattr(temp, "GROUP_EPHEMERAL_MODE") and temp.GROUP_EPHEMERAL_MODE is not None:
+            return bool(temp.GROUP_EPHEMERAL_MODE)
+    except Exception:
+        pass
+
+    doc = await settings_col.find_one({"_id": "group_ephemeral_mode"})
+    val = bool(doc.get("enabled", False)) if doc else False
+    try:
+        from utils import temp
+        temp.GROUP_EPHEMERAL_MODE = val
+    except Exception:
+        pass
+    return val
+
+
+async def load_group_ephemeral_cache():
+    """Preload group ephemeral mode setting into memory cache at startup."""
+    try:
+        await is_group_ephemeral_mode()
+    except Exception as e:
+        logger.warning(f"Failed to load group ephemeral cache: {e}")
+
 async def is_announcement_sent(announcement_key: str, filter_type: str = None, filter_id: str = None) -> bool:
     """Check if an announcement has already been sent for a series or movie."""
     key = str(announcement_key).strip()
