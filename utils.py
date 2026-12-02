@@ -97,6 +97,9 @@ class temp(object):
     MYBOT_WAITING_TOKEN = {}
     DISTRIBUTION_CHANNEL = None
     SUPER_FILTER_ENABLED = True
+    GROUP_EPHEMERAL_MODE = None
+    EPHEMERAL_MESSAGES = {}
+    EPHEMERAL_MSG_BY_ID = {}
     GLOBAL_SERIES_THUMBNAIL = None
 
 
@@ -5015,6 +5018,840 @@ async def send_file_to_user_distributed(
         return user_msg
 
     return None
+
+
+# ─── Group Ephemeral ("Only visible to you") Bot API Helpers ─────────────────
+
+def is_ephemeral_message(chat_id: int | str, msg_id: int | str) -> dict | None:
+    """Return metadata dict if (chat_id, msg_id) is a tracked ephemeral message."""
+    if not chat_id or not msg_id:
+        return None
+    try:
+        key = (int(chat_id), int(msg_id))
+        info_d = getattr(temp, "EPHEMERAL_MESSAGES", {}).get(key)
+        if info_d:
+            return info_d
+        return getattr(temp, "EPHEMERAL_MSG_BY_ID", {}).get(int(msg_id))
+    except Exception:
+        return None
+
+
+def extract_query_chat_msg(query, key: str = None) -> tuple[int, int]:
+    """Safely extract (chat_id, msg_id) from a CallbackQuery, including ephemeral messages."""
+    msg = getattr(query, "message", None)
+    chat_id = getattr(getattr(msg, "chat", None), "id", None) if msg else None
+    msg_id = getattr(msg, "id", None) if msg else None
+
+    if (not chat_id or not msg_id) and key and "-" in str(key):
+        try:
+            c_part, m_part = str(key).rsplit("-", 1)
+            if not chat_id:
+                chat_id = int(c_part)
+            if not msg_id:
+                msg_id = int(m_part)
+        except Exception:
+            pass
+
+    if (not chat_id) and msg_id:
+        ep_info = getattr(temp, "EPHEMERAL_MSG_BY_ID", {}).get(int(msg_id))
+        if ep_info:
+            chat_id = ep_info.get("chat_id")
+
+    return int(chat_id or 0), int(msg_id or 0)
+
+
+def _get_ephemeral_bot_token(client=None) -> str:
+    """Resolve the Telegram Bot API token for the given client."""
+    import info
+    tok = getattr(client, "bot_token", None) or getattr(client, "_bot_token", None)
+    if tok:
+        return str(tok).strip()
+    c_bid = getattr(getattr(client, "me", None), "id", None)
+    if c_bid and hasattr(temp, "DELIVERY_BOT_INFO"):
+        d_info = temp.DELIVERY_BOT_INFO.get(int(c_bid))
+        if isinstance(d_info, dict) and d_info.get("token"):
+            return str(d_info["token"]).strip()
+    return str(
+        getattr(info, "BOT_TOKEN", "")
+        or os.environ.get("BOT_TOKEN", "")
+        or getattr(temp, "BOT_TOKEN", "")
+        or ""
+    ).strip()
+
+
+def _serialize_ephemeral_markup(reply_markup, strip_styles: bool = False) -> dict | None:
+    """Convert a Pyrogram InlineKeyboardMarkup (or list/dict) into Bot API JSON reply_markup."""
+    if not reply_markup:
+        return None
+    if isinstance(reply_markup, dict):
+        return reply_markup
+
+    rows_src = getattr(reply_markup, "inline_keyboard", None)
+    if rows_src is None and isinstance(reply_markup, list):
+        rows_src = reply_markup
+    if not rows_src:
+        return None
+
+    out_rows = []
+    for row in rows_src:
+        out_row = []
+        for btn in (row if isinstance(row, list) else [row]):
+            if isinstance(btn, dict):
+                b_dict = dict(btn)
+                if strip_styles:
+                    b_dict.pop("style", None)
+                    b_dict.pop("icon_custom_emoji_id", None)
+                out_row.append(b_dict)
+                continue
+            b_dict = {"text": str(getattr(btn, "text", "") or "")}
+            if getattr(btn, "url", None):
+                b_dict["url"] = str(btn.url)
+            elif getattr(btn, "callback_data", None):
+                cb = btn.callback_data
+                b_dict["callback_data"] = cb.decode("utf-8") if isinstance(cb, bytes) else str(cb)
+            elif getattr(btn, "switch_inline_query_current_chat", None) is not None:
+                b_dict["switch_inline_query_current_chat"] = str(btn.switch_inline_query_current_chat)
+            elif getattr(btn, "switch_inline_query", None) is not None:
+                b_dict["switch_inline_query"] = str(btn.switch_inline_query)
+            if not strip_styles:
+                style = getattr(btn, "style", None)
+                if style:
+                    b_dict["style"] = str(style)
+                icon_id = getattr(btn, "icon_custom_emoji_id", None)
+                if icon_id:
+                    b_dict["icon_custom_emoji_id"] = str(icon_id)
+            out_row.append(b_dict)
+        if out_row:
+            out_rows.append(out_row)
+    return {"inline_keyboard": out_rows} if out_rows else None
+
+
+def _register_ephemeral_message(client, chat_id: int, ephem_msg_id: int, receiver_user_id: int, is_photo: bool, bot_token: str):
+    """Store ephemeral message state and populate Pyrogram message_cache so callbacks resolve cleanly."""
+    from pyrogram import enums
+    from pyrogram.types import Message as PyroMsg, Chat as PyroChat
+
+    cid = int(chat_id)
+    mid = int(ephem_msg_id)
+    uid = int(receiver_user_id)
+
+    if not hasattr(temp, "EPHEMERAL_MESSAGES") or not isinstance(temp.EPHEMERAL_MESSAGES, dict):
+        temp.EPHEMERAL_MESSAGES = {}
+    if not hasattr(temp, "EPHEMERAL_MSG_BY_ID") or not isinstance(temp.EPHEMERAL_MSG_BY_ID, dict):
+        temp.EPHEMERAL_MSG_BY_ID = {}
+
+    if len(temp.EPHEMERAL_MESSAGES) > 5000:
+        temp.EPHEMERAL_MESSAGES.clear()
+    if len(temp.EPHEMERAL_MSG_BY_ID) > 5000:
+        temp.EPHEMERAL_MSG_BY_ID.clear()
+
+    meta = {
+        "chat_id": cid,
+        "msg_id": mid,
+        "user_id": uid,
+        "is_photo": bool(is_photo),
+        "bot_token": bot_token
+    }
+    temp.EPHEMERAL_MESSAGES[(cid, mid)] = meta
+    temp.EPHEMERAL_MSG_BY_ID[mid] = meta
+
+    try:
+        syn_chat = PyroChat(id=cid, type=enums.ChatType.SUPERGROUP, client=client)
+        syn_msg = PyroMsg(
+            id=mid,
+            chat=syn_chat,
+            from_user=getattr(client, "me", None),
+            caption="ephemeral" if is_photo else None,
+            text=None if is_photo else "ephemeral",
+            client=client
+        )
+        if client and hasattr(client, "message_cache") and client.message_cache is not None:
+            client.message_cache[(cid, mid)] = syn_msg
+        return syn_msg
+    except Exception:
+        class _MiniChat:
+            def __init__(self, cid_):
+                self.id = cid_
+                self.type = enums.ChatType.SUPERGROUP
+        class _MiniMsg:
+            def __init__(self, cid_, mid_, is_p):
+                self.id = mid_
+                self.chat = _MiniChat(cid_)
+                self.photo = bool(is_p)
+                self.caption = "ephemeral" if is_p else None
+                self.text = None if is_p else "ephemeral"
+        return _MiniMsg(cid, mid, is_photo)
+
+
+async def send_ephemeral_group_message(
+    client,
+    chat_id: int,
+    receiver_user_id: int,
+    text: str = None,
+    photo: str | list[str] = None,
+    caption: str = None,
+    reply_markup=None,
+    reply_to_message_id: int = None,
+    callback_query_id: str = None
+):
+    """
+    Send an ephemeral message ('Only visible to you') in a group using Telegram Bot API HTTP.
+    Returns a synthetic Pyrogram Message object on success, or None on failure.
+    """
+    import aiohttp
+    import info
+
+    bot_tok = _get_ephemeral_bot_token(client)
+    if not bot_tok or not chat_id or not receiver_user_id:
+        return None
+
+    cid = int(chat_id)
+    uid = int(receiver_user_id)
+    ephem_params = {"receiver_user_id": uid}
+    if callback_query_id:
+        ephem_params["callback_query_id"] = str(callback_query_id)
+
+    photo_candidates = []
+    if isinstance(photo, list):
+        photo_candidates = [str(p).strip() for p in photo if p and str(p).strip() and str(p).strip().upper() != "N/A"]
+    elif photo and str(photo).strip() and str(photo).strip().upper() != "N/A":
+        photo_candidates = [str(photo).strip()]
+
+    default_poster = getattr(info, "DEFAULT_POSTER", None) or "https://files.catbox.moe/zck4ym.jpg"
+    if photo_candidates and str(default_poster) not in photo_candidates:
+        photo_candidates.append(str(default_poster))
+
+    msg_body = str(caption if caption is not None else (text or ""))
+    styled_mk = _serialize_ephemeral_markup(reply_markup, strip_styles=False)
+    plain_mk = _serialize_ephemeral_markup(reply_markup, strip_styles=True)
+
+    attempts = []
+    for p_url in photo_candidates[:3]:
+        attempts.append(("sendPhoto", True, {
+            "chat_id": cid,
+            "photo": p_url,
+            "caption": msg_body[:1024],
+            "parse_mode": "HTML",
+            "ephemeral_message_parameters": ephem_params
+        }))
+    attempts.append(("sendMessage", False, {
+        "chat_id": cid,
+        "text": msg_body[:4096],
+        "parse_mode": "HTML",
+        "ephemeral_message_parameters": ephem_params
+    }))
+
+    async with aiohttp.ClientSession() as session:
+        for method, is_photo, base_payload in attempts:
+            for mk_variant in ([styled_mk, plain_mk] if styled_mk else [None]):
+                for use_reply in ([True, False] if reply_to_message_id else [False]):
+                    payload = dict(base_payload)
+                    if mk_variant:
+                        payload["reply_markup"] = mk_variant
+                    if use_reply and reply_to_message_id:
+                        payload["reply_parameters"] = {"message_id": int(reply_to_message_id), "allow_sending_without_reply": True}
+
+                    api_url = f"https://api.telegram.org/bot{bot_tok}/{method}"
+                    try:
+                        async with session.post(api_url, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                            res_json = await resp.json()
+                            if res_json.get("ok"):
+                                res_obj = res_json.get("result") or {}
+                                ephem_id = res_obj.get("ephemeral_message_id") or res_obj.get("message_id")
+                                if ephem_id:
+                                    return _register_ephemeral_message(client, cid, ephem_id, uid, is_photo, bot_tok)
+                            desc = str(res_json.get("description", ""))
+                            desc_low = desc.lower()
+                            logger.warning(f"[EPHEMERAL SEND FAILED] method={method} chat={cid} user={uid} desc={desc}")
+                            if use_reply and any(x in desc_low for x in ("reply", "message to be replied not found")):
+                                continue
+                            if mk_variant is styled_mk and any(x in desc_low for x in ("style", "reply_markup", "button")):
+                                break
+                            if any(x in desc_low for x in ("not enough rights", "not a member", "kicked", "forbidden", "chat not found", "ephemeral")):
+                                if "ephemeral" in desc_low or "administrator" in desc_low:
+                                    return None
+                            break
+                    except Exception as ex:
+                        logger.warning(f"[EPHEMERAL SEND EXCEPTION] method={method} err={ex}")
+                        break
+    return None
+
+
+async def edit_ephemeral_group_message(
+    client,
+    chat_id: int,
+    message_id: int,
+    receiver_user_id: int = None,
+    text: str = None,
+    caption: str = None,
+    photo: str = None,
+    reply_markup=None
+) -> bool:
+    """
+    Edit an existing ephemeral message via Telegram Bot API HTTP
+    (editEphemeralMessageMedia / editEphemeralMessageCaption / editEphemeralMessageText).
+    """
+    import aiohttp
+
+    meta = is_ephemeral_message(chat_id, message_id) or {}
+    uid = int(receiver_user_id or meta.get("user_id") or 0)
+    bot_tok = meta.get("bot_token") or _get_ephemeral_bot_token(client)
+    is_photo = meta.get("is_photo", False)
+    if not uid or not bot_tok:
+        return False
+
+    cid = int(chat_id)
+    mid = int(message_id)
+    styled_mk = _serialize_ephemeral_markup(reply_markup, strip_styles=False)
+    plain_mk = _serialize_ephemeral_markup(reply_markup, strip_styles=True)
+    body = str(caption if caption is not None else (text or ""))
+
+    if photo and str(photo).strip() and str(photo).strip().upper() != "N/A":
+        method = "editEphemeralMessageMedia"
+        base_payload = {
+            "chat_id": cid,
+            "receiver_user_id": uid,
+            "ephemeral_message_id": mid,
+            "media": {
+                "type": "photo",
+                "media": str(photo).strip(),
+                "caption": body[:1024],
+                "parse_mode": "HTML"
+            }
+        }
+        new_is_photo = True
+    elif is_photo:
+        method = "editEphemeralMessageCaption"
+        base_payload = {
+            "chat_id": cid,
+            "receiver_user_id": uid,
+            "ephemeral_message_id": mid,
+            "caption": body[:1024],
+            "parse_mode": "HTML"
+        }
+        new_is_photo = True
+    else:
+        method = "editEphemeralMessageText"
+        base_payload = {
+            "chat_id": cid,
+            "receiver_user_id": uid,
+            "ephemeral_message_id": mid,
+            "text": body[:4096],
+            "parse_mode": "HTML"
+        }
+        new_is_photo = False
+
+    async with aiohttp.ClientSession() as session:
+        for mk_variant in ([styled_mk, plain_mk] if styled_mk else [None]):
+            payload = dict(base_payload)
+            if mk_variant:
+                payload["reply_markup"] = mk_variant
+            api_url = f"https://api.telegram.org/bot{bot_tok}/{method}"
+            try:
+                async with session.post(api_url, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    res_json = await resp.json()
+                    if res_json.get("ok"):
+                        _register_ephemeral_message(client, cid, mid, uid, new_is_photo, bot_tok)
+                        return True
+                    desc = str(res_json.get("description", ""))
+                    if "message is not modified" in desc.lower():
+                        return True
+                    logger.warning(f"[EPHEMERAL EDIT FAILED] method={method} chat={cid} mid={mid} desc={desc}")
+                    if mk_variant is styled_mk and any(x in desc.lower() for x in ("style", "reply_markup", "button")):
+                        continue
+                    # If editEphemeralMessageMedia failed on photo URL, try updating caption/text instead
+                    if method == "editEphemeralMessageMedia":
+                        fb_method = "editEphemeralMessageCaption" if is_photo else "editEphemeralMessageText"
+                        fb_payload = {
+                            "chat_id": cid,
+                            "receiver_user_id": uid,
+                            "ephemeral_message_id": mid,
+                            ("caption" if is_photo else "text"): body[:1024 if is_photo else 4096],
+                            "parse_mode": "HTML"
+                        }
+                        if mk_variant:
+                            fb_payload["reply_markup"] = mk_variant
+                        async with session.post(f"https://api.telegram.org/bot{bot_tok}/{fb_method}", json=fb_payload, timeout=aiohttp.ClientTimeout(total=10)) as fb_resp:
+                            fb_json = await fb_resp.json()
+                            if fb_json.get("ok") or "not modified" in str(fb_json.get("description", "")).lower():
+                                return True
+                    break
+            except Exception as ex:
+                logger.warning(f"[EPHEMERAL EDIT EXCEPTION] method={method} err={ex}")
+                break
+    return False
+
+
+async def delete_ephemeral_group_message(client, chat_id: int, message_id: int, receiver_user_id: int = None) -> bool:
+    """Delete an ephemeral message via Telegram Bot API deleteEphemeralMessage."""
+    import aiohttp
+
+    meta = is_ephemeral_message(chat_id, message_id) or {}
+    uid = int(receiver_user_id or meta.get("user_id") or 0)
+    bot_tok = meta.get("bot_token") or _get_ephemeral_bot_token(client)
+    if not uid or not bot_tok:
+        return False
+
+    payload = {
+        "chat_id": int(chat_id),
+        "receiver_user_id": uid,
+        "ephemeral_message_id": int(message_id)
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"https://api.telegram.org/bot{bot_tok}/deleteEphemeralMessage", json=payload, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                res_json = await resp.json()
+                if res_json.get("ok"):
+                    if hasattr(temp, "EPHEMERAL_MESSAGES"):
+                        temp.EPHEMERAL_MESSAGES.pop((int(chat_id), int(message_id)), None)
+                    if hasattr(temp, "EPHEMERAL_MSG_BY_ID"):
+                        temp.EPHEMERAL_MSG_BY_ID.pop(int(message_id), None)
+                    return True
+    except Exception as ex:
+        logger.debug(f"[EPHEMERAL DELETE ERROR] {ex}")
+    return False
+
+
+def _detect_bot_api_media_method(file_id: str, file_name: str = "") -> tuple[str, str, list[str]]:
+    """Return (bot_api_method, media_field_name, file_id_candidates) from a Pyrogram/BotAPI file_id."""
+    from pyrogram.file_id import FileId, FileType
+
+    candidates = []
+    method = "sendDocument"
+    field = "document"
+
+    try:
+        decoded = FileId.decode(str(file_id))
+        re_encoded = decoded.encode()
+        if re_encoded and re_encoded not in candidates:
+            candidates.append(re_encoded)
+        if decoded.file_type in (FileType.VIDEO, FileType.VIDEO_NOTE):
+            method, field = "sendVideo", "video"
+        elif decoded.file_type == FileType.AUDIO:
+            method, field = "sendAudio", "audio"
+        elif decoded.file_type == FileType.ANIMATION:
+            method, field = "sendAnimation", "animation"
+    except Exception:
+        fn_low = str(file_name or "").lower()
+        if fn_low.endswith((".mp4", ".mkv", ".mov", ".webm", ".avi")):
+            method, field = "sendVideo", "video"
+
+    if str(file_id) not in candidates:
+        candidates.append(str(file_id))
+    return method, field, candidates
+
+
+async def _refresh_native_bot_file_id(client, raw_file_id: str, chat_id_coord=None, message_id_coord=None) -> str | None:
+    """
+    Use a buffer channel (distribution channel or LOG_CHANNEL) to obtain a fresh Bot API-compatible
+    file_id belonging to `client` when a legacy/cross-bot file_id is rejected by Bot API HTTP.
+    """
+    import info
+    from pyrogram import enums
+
+    buf_chan = None
+    try:
+        from database.series_db import get_distribution_channel
+        buf_chan = await get_distribution_channel()
+    except Exception:
+        pass
+    if not buf_chan:
+        buf_chan = getattr(info, "LOG_CHANNEL", None)
+    if not buf_chan:
+        return None
+
+    buf_msg = None
+    try:
+        buf_msg = await client.send_cached_media(chat_id=buf_chan, file_id=str(raw_file_id), caption="")
+    except Exception:
+        buf_msg = None
+
+    if not buf_msg and chat_id_coord and message_id_coord:
+        try:
+            buf_msg = await client.copy_message(
+                chat_id=buf_chan,
+                from_chat_id=int(chat_id_coord),
+                message_id=int(message_id_coord),
+                caption=""
+            )
+        except Exception:
+            buf_msg = None
+
+    if buf_msg and getattr(buf_msg, "id", None):
+        fresh_fid = None
+        try:
+            m_attr = getattr(buf_msg.media, "value", "document") if getattr(buf_msg, "media", None) else "document"
+            media_obj = getattr(buf_msg, m_attr, None)
+            if media_obj and getattr(media_obj, "file_id", None):
+                fresh_fid = str(media_obj.file_id)
+                c_bid = str(getattr(getattr(client, "me", None), "id", "") or "")
+                if c_bid:
+                    from database.ia_filterdb import unpack_new_file_id, col, sec_col
+                    from info import MULTIPLE_DATABASE
+                    packed_fid = unpack_new_file_id(fresh_fid)
+                    up_d = {"$set": {f"bot_file_map.{c_bid}": packed_fid}, "$addToSet": {"file_ids": packed_fid}}
+                    col.update_one({"$or": [{"file_id": str(raw_file_id)}, {"file_ids": str(raw_file_id)}]}, up_d)
+                    if MULTIPLE_DATABASE:
+                        sec_col.update_one({"$or": [{"file_id": str(raw_file_id)}, {"file_ids": str(raw_file_id)}]}, up_d)
+        except Exception:
+            pass
+        asyncio.create_task(_safe_delete_channel_message(client, buf_chan, buf_msg.id))
+        return fresh_fid
+    return None
+
+
+async def send_ephemeral_file_in_group(
+    client,
+    chat_id: int,
+    receiver_user_id: int,
+    file_doc: dict | str,
+    caption: str = "",
+    callback_query_id: str = None
+) -> bool:
+    """
+    Send a media file (document/video/audio) inside a group as an ephemeral message
+    visible ONLY to `receiver_user_id`. Handles FloodWait and cross-bot file_id refresh.
+    """
+    import aiohttp
+
+    bot_tok = _get_ephemeral_bot_token(client)
+    if not bot_tok or not chat_id or not receiver_user_id:
+        return False
+
+    if isinstance(file_doc, str):
+        file_doc = {"file_id": file_doc}
+
+    c_bid = str(getattr(getattr(client, "me", None), "id", "") or "")
+    raw_fid = str((file_doc.get("bot_file_map") or {}).get(c_bid) or file_doc.get("file_id") or "")
+    if not raw_fid:
+        return False
+
+    fname = file_doc.get("file_name", "")
+    method, field, fid_candidates = _detect_bot_api_media_method(raw_fid, fname)
+    ephem_params = {"receiver_user_id": int(receiver_user_id)}
+    if callback_query_id:
+        ephem_params["callback_query_id"] = str(callback_query_id)
+
+    async def _post_media(sess, api_method: str, media_field: str, fid_val: str) -> tuple[bool, str, int]:
+        payload = {
+            "chat_id": int(chat_id),
+            media_field: fid_val,
+            "caption": str(caption or "")[:1024],
+            "parse_mode": "HTML",
+            "ephemeral_message_parameters": ephem_params
+        }
+        try:
+            async with sess.post(f"https://api.telegram.org/bot{bot_tok}/{api_method}", json=payload, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                res_json = await resp.json()
+                if res_json.get("ok"):
+                    return True, "", 0
+                desc = str(res_json.get("description", ""))
+                retry_after = int((res_json.get("parameters") or {}).get("retry_after", 0) or 0)
+                return False, desc, retry_after
+        except Exception as ex:
+            return False, str(ex), 0
+
+    async with aiohttp.ClientSession() as session:
+        for fid_cand in fid_candidates:
+            for _attempt in range(2):
+                ok, desc, retry_after = await _post_media(session, method, field, fid_cand)
+                if ok:
+                    return True
+                if retry_after > 0:
+                    await asyncio.sleep(min(retry_after + 1, 30))
+                    continue
+                if method != "sendDocument" and "type" in desc.lower():
+                    ok2, desc2, _ = await _post_media(session, "sendDocument", "document", fid_cand)
+                    if ok2:
+                        return True
+                break
+
+        # Refresh file_id via buffer channel if packed/cross-bot file_id was rejected
+        fresh_fid = await _refresh_native_bot_file_id(
+            client,
+            raw_fid,
+            chat_id_coord=file_doc.get("chat_id"),
+            message_id_coord=file_doc.get("message_id")
+        )
+        if fresh_fid:
+            m2, f2, _ = _detect_bot_api_media_method(fresh_fid, fname)
+            ok, desc, retry_after = await _post_media(session, m2, f2, fresh_fid)
+            if ok:
+                return True
+            if retry_after > 0:
+                await asyncio.sleep(min(retry_after + 1, 30))
+                ok, _, _ = await _post_media(session, m2, f2, fresh_fid)
+                if ok:
+                    return True
+            if m2 != "sendDocument":
+                ok2, _, _ = await _post_media(session, "sendDocument", "document", fresh_fid)
+                if ok2:
+                    return True
+
+    return False
+
+
+async def deliver_super_files_ephemeral_in_group(
+    client,
+    chat_id: int,
+    user_id: int,
+    files: list,
+    filter_type: str = "movie",
+    title: str = "",
+    language: str = "",
+    quality: str = "",
+    season: int = None,
+    sdoc: dict = None,
+    callback_query_id: str = None
+) -> int:
+    """
+    Deliver Super Movie or Super Series files directly inside a group as ephemeral messages
+    ('Only visible to you') visible exclusively to `user_id`.
+    """
+    import html
+    if not files:
+        return 0
+
+    # Preload missing file metadata if only file_id strings/partial dicts were passed
+    missing_ids = []
+    for f in files:
+        if isinstance(f, str):
+            missing_ids.append(f)
+        elif isinstance(f, dict) and (not f.get("file_name") or not f.get("file_size")):
+            if f.get("file_id"):
+                missing_ids.append(f["file_id"])
+    preloaded_map = {}
+    if missing_ids:
+        try:
+            from database.ia_filterdb import get_bulk_file_details
+            preloaded_map = await get_bulk_file_details(missing_ids)
+        except Exception:
+            pass
+
+    ordered_files = []
+    seen_ids = set()
+    for f in files:
+        if isinstance(f, str):
+            fdoc = preloaded_map.get(f, {"file_id": f})
+        elif isinstance(f, dict):
+            fid = f.get("file_id")
+            fdoc = {**preloaded_map[fid], **f} if (fid and fid in preloaded_map) else dict(f)
+        else:
+            continue
+        fid = fdoc.get("file_id")
+        if fid:
+            if fid in seen_ids:
+                continue
+            seen_ids.add(fid)
+        ordered_files.append(fdoc)
+
+    if filter_type == "series":
+        try:
+            from plugins.series import _extract_episode_number
+        except Exception:
+            _extract_episode_number = None
+
+        def _ep_sort_key(f):
+            ep = f.get("episode")
+            if isinstance(ep, int) and ep > 0:
+                return (ep, f.get("file_name", ""))
+            try:
+                if ep is not None and str(ep).strip().lstrip("-").isdigit() and int(str(ep).strip()) > 0:
+                    return (int(str(ep).strip()), f.get("file_name", ""))
+            except Exception:
+                pass
+            if _extract_episode_number:
+                ex = _extract_episode_number(f.get("file_name", ""))
+                if ex is not None and ex > 0:
+                    return (ex, f.get("file_name", ""))
+            return (99999, f.get("file_name", ""))
+
+        ordered_files.sort(key=_ep_sort_key)
+
+    total_files = len(ordered_files)
+    if total_files == 0:
+        return 0
+
+    lang_clean = str(language or "Multi").strip().replace(" ", "_")
+    qual_clean = str(quality or "HD").strip().replace(" ", "_")
+
+    if filter_type == "series":
+        s_num = int(season) if (season is not None and str(season).isdigit()) else 1
+        header_text = (
+            f"#Series {s_num:02d}\n"
+            f"#{lang_clean}\n"
+            f"#{qual_clean}\n\n"
+            f"<i>👁 Sending {total_files} episode(s) here (Only visible to you)...</i>"
+        )
+    else:
+        if quality == "SRT" or language == "Subtitle":
+            header_text = f"📝 <b>{html.escape(str(title))} (Subtitles)</b>\n#Subtitles\n\n<i>👁 Sending {total_files} file(s) here (Only visible to you)...</i>"
+        else:
+            header_text = (
+                f"🎬 <b>{html.escape(str(title))}</b>\n"
+                f"#{lang_clean}\n"
+                f"#{qual_clean}\n\n"
+                f"<i>👁 Sending {total_files} file(s) here (Only visible to you)...</i>"
+            )
+
+    await send_ephemeral_group_message(
+        client=client,
+        chat_id=chat_id,
+        receiver_user_id=user_id,
+        text=header_text,
+        callback_query_id=callback_query_id
+    )
+
+    ep_titles_map = {}
+    file_ep_info = []
+    if filter_type == "series":
+        try:
+            from plugins.series import _extract_episode_number, _extract_season_number
+            for f in ordered_files:
+                s_v = f.get("season")
+                e_v = f.get("episode")
+                fn = f.get("file_name", "")
+                if s_v is None or str(s_v).strip() in ("0", "None", ""):
+                    s_v = _extract_season_number(fn) or (season or 1)
+                if e_v is None or str(e_v).strip() in ("0", "None", ""):
+                    e_v = _extract_episode_number(fn) or 1
+                try:
+                    s_i = int(s_v)
+                except Exception:
+                    s_i = 1
+                try:
+                    e_i = int(e_v)
+                except Exception:
+                    e_i = 1
+                file_ep_info.append((s_i, e_i))
+            tmdb_id = (sdoc.get("tmdb_id") if sdoc else None) or ordered_files[0].get("tmdb_id")
+            imdb_id = (sdoc.get("imdb_id") if sdoc else None) or ordered_files[0].get("imdb_id")
+            ep_titles_map = await prefetch_series_episode_titles(
+                series_name=title,
+                tmdb_id=tmdb_id,
+                imdb_id=imdb_id,
+                pairs=file_ep_info
+            )
+        except Exception:
+            pass
+
+    delivered = 0
+    for idx, fdoc in enumerate(ordered_files, 1):
+        fname = html.escape(str(fdoc.get("file_name", "File")).strip()[:900])
+        fsize = get_size(fdoc.get("file_size", 0)) if fdoc.get("file_size") else "Unknown Size"
+        raw_lang = fdoc.get("language") or language or "Unknown"
+        lang_str = html.escape(str(raw_lang).strip())
+        raw_qual = fdoc.get("quality") or fdoc.get("resolution") or quality or "HD"
+        res_str = html.escape(str(raw_qual).strip())
+
+        if filter_type == "series":
+            pair = file_ep_info[idx - 1] if (0 <= idx - 1 < len(file_ep_info)) else (1, idx)
+            ep_title = html.escape(str(ep_titles_map.get(pair) or f"Episode {pair[1]:02d}").strip())
+            raw_codec = fdoc.get("codec") or ("H.265 10bit" if ("265" in str(raw_qual).lower() or "hevc" in fname.lower()) else ("H.264" if "264" in str(raw_qual).lower() else "AAC/x264"))
+            codec_str = html.escape(str(raw_codec).strip())
+            cap = (
+                f"o Series: {html.escape(str(title or fname))}\n"
+                f"o Language: {lang_str}\n"
+                f"o Resolution: {res_str}\n"
+                f"o Codec: {codec_str}\n"
+                f"o Episode Title: {ep_title}\n"
+                f"o File Size: {fsize}\n\n"
+                f"<blockquote>👁 Only visible to you • Forward to Saved Messages to keep!</blockquote>"
+            )
+        else:
+            cap = (
+                f"<i>⇝ File Name: {fname}\n"
+                f"⇝ Size: {fsize}\n"
+                f"⇝ Language: {lang_str}\n"
+                f"⇝ Total: {idx}/{total_files}\n\n"
+                f"❧ https://t.me/+5RSSPoQTypk3ZmE1</i>\n\n"
+                f"<blockquote>👁 Only visible to you • Forward to Saved Messages to keep!</blockquote>"
+            )
+
+        ok = await send_ephemeral_file_in_group(
+            client=client,
+            chat_id=chat_id,
+            receiver_user_id=user_id,
+            file_doc=fdoc,
+            caption=cap
+        )
+        if ok:
+            delivered += 1
+        await asyncio.sleep(0.25)
+
+    return delivered
+
+
+async def should_use_group_ephemeral(chat_id: int | str, user_id: int | str, msg_id: int | str = None) -> bool:
+    """
+    Return True when Super Filter group replies/delivery should be sent ephemerally ('Only visible to you').
+    Requires a group chat (chat_id < 0), a real user (user_id > 0), and either the message is already
+    ephemeral or Group Ephemeral Mode is enabled in settings.
+    """
+    try:
+        cid = int(chat_id or 0)
+        uid = int(user_id or 0)
+    except Exception:
+        return False
+    if cid >= 0 or uid <= 0:
+        return False
+    if msg_id and is_ephemeral_message(cid, msg_id):
+        return True
+    try:
+        from database.series_db import is_group_ephemeral_mode
+        return await is_group_ephemeral_mode()
+    except Exception:
+        return False
+
+
+async def send_ephemeral_fsub_prompt(client, chat_id: int, user_id: int, req_key: str, callback_query_id: str = None) -> bool:
+    """
+    Checks Force Subscribe for ephemeral group delivery.
+    Returns True if user is subscribed (or FSub disabled), False if an ephemeral FSub prompt was sent.
+    """
+    import info
+    from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+    auth_ch = getattr(info, "AUTH_CHANNEL", None)
+    admins = getattr(info, "ADMINS", []) or []
+    if not auth_ch or user_id in admins:
+        return True
+    try:
+        if await is_subscribed(client, user_id):
+            return True
+    except Exception:
+        return True
+
+    req_mode = getattr(info, "REQUEST_TO_JOIN_MODE", False)
+    invite_link = await get_fsub_invite_link(client, auth_ch, creates_join_request=req_mode)
+    if not invite_link:
+        return True
+
+    btn_text = "📢 Send Join Request" if req_mode else "📢 Join Channel"
+    text = (
+        "📢 <b>Channel Join Request</b>\n\n"
+        "ഫയലുകൾ ലഭിക്കുന്നതിന് മുമ്പ് ഞങ്ങളുടെ ചാനലിലേക്ക് Join Request അയയ്ക്കുക.\n"
+        "Request അയച്ച ശേഷം താഴെയുള്ള Try Again ബട്ടൺ ക്ലിക്ക് ചെയ്യുക.\n\n"
+        "Please send a Join Request to our channel before getting the files, then click Try Again."
+    ) if req_mode else (
+        "📢 <b>Force Subscribe Channel</b>\n\n"
+        "ഫയലുകൾ ലഭിക്കുന്നതിന് മുമ്പ് ഞങ്ങളുടെ ചാനലിൽ Join ചെയ്യുക.\n"
+        "Join ചെയ്ത ശേഷം താഴെയുള്ള Try Again ബട്ടൺ ക്ലിക്ക് ചെയ്യുക.\n\n"
+        "Please join our channel before getting the files, then click Try Again."
+    )
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(btn_text, url=invite_link)],
+        [InlineKeyboardButton("🔄 Try Again", callback_data=f"checksub#ephem#{req_key}")]
+    ])
+    sent = await send_ephemeral_group_message(
+        client=client,
+        chat_id=chat_id,
+        receiver_user_id=user_id,
+        text=text,
+        reply_markup=markup,
+        callback_query_id=callback_query_id
+    )
+    return False if sent else True
 
 
 
