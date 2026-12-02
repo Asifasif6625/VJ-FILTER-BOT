@@ -5914,24 +5914,6 @@ async def execute_normal_group_file_delivery(client: Client, user_id: int, group
         except Exception:
             pass
 
-        # Determine the private message link of the stop message (delivery control message)
-        ctrl_msg_id = getattr(ctrl_msg, "id", None)
-        bot_id = getattr(getattr(client, "me", None), "id", None)
-        if not bot_id and getattr(ctrl_msg, "from_user", None):
-            bot_id = getattr(ctrl_msg.from_user, "id", None)
-        if not bot_id and getattr(client, "bot_token", None):
-            try:
-                bot_id = int(str(client.bot_token).split(":")[0])
-            except Exception:
-                pass
-        if not bot_id and hasattr(temp, "BOT") and getattr(getattr(temp, "BOT", None), "me", None):
-            bot_id = getattr(temp.BOT.me, "id", None)
-        if not bot_id and hasattr(temp, "ME"):
-            bot_id = temp.ME
-
-        stop_msg_link = f"tg://openmessage?user_id={bot_id}&message_id={ctrl_msg_id}"
-        stop_link_html = f"<a href='{stop_msg_link}'>click -🆂🆃🅾🅿 🅵🅸🅻🅴🆂</a>"
-
         for idx, f in enumerate(sorted_files, 1):
             sess = getattr(temp, "NORMAL_DELIVERY_SESSIONS", {}).get(session_id, {})
             if sess.get("cancelled"):
@@ -5949,7 +5931,6 @@ async def execute_normal_group_file_delivery(client: Client, user_id: int, group
                 f"𖡡 Total File: {idx}/{total_files}\n\n"
                 f"@{html.escape(str(bot_username))}\n"
                 f"</i>\n"
-                f"🛑 {stop_link_html}\n\n"
                 f"<blockquote>⚠️ This file will be deleted in {del_caption_tag}. Forward to Saved Messages!</blockquote>"
             )
 
@@ -6119,6 +6100,63 @@ async def cmd_normal_filter_announce(client: Client, message: Message):
     # Mode A: User provided search query directly (e.g. /ano Tik Tik Tik)
     if query_arg and not reply_to:
         status_msg = await message.reply_text(f"🔍 <i>Searching for '{html.escape(query_arg)}' to announce...</i>", parse_mode=enums.ParseMode.HTML)
+
+        # 1. Search Super Filter (Super Movies & Super Series) first
+        try:
+            from database.series_db import search_super_movies, search_series, clean_series_title, normalize_search_text
+            from plugins.series import announce_filter_created
+            clean_q = clean_series_title(query_arg)
+            super_movies, series_list = await asyncio.gather(
+                search_super_movies(query_arg),
+                search_series(clean_q)
+            )
+            valid_movies = [m for m in super_movies if m.get("file_ids") or m.get("coming_soon") or m.get("status") == "coming_soon"]
+            super_matches = []
+            for m in valid_movies:
+                super_matches.append(("movie", str(m["_id"]), m.get("title", "Movie"), str(m.get("year", "N/A"))))
+            for s in series_list:
+                super_matches.append(("series", str(s["_id"]), s.get("name", "Series"), str(s.get("year", "N/A"))))
+
+            if super_matches:
+                selected = None
+                if len(super_matches) == 1:
+                    selected = super_matches[0]
+                else:
+                    q_norm = normalize_search_text(clean_q)
+                    exact_matches = [m for m in super_matches if normalize_search_text(clean_series_title(m[2])) == q_norm]
+                    if len(exact_matches) == 1:
+                        selected = exact_matches[0]
+
+                if selected:
+                    ftype, fid, ftitle, fyear = selected
+                    ok = await announce_filter_created(client, filter_type=ftype, filter_id=fid, force=True)
+                    if ok:
+                        post_link = f"https://t.me/c/{str(channel_id).replace('-100', '')}" if str(channel_id).startswith("-100") else ""
+                        link_info = f"\n🔗 <a href='{post_link}'>View Channel</a>" if post_link else ""
+                        return await status_msg.edit_text(
+                            f"✅ <b>Super Filter Announcement posted successfully!</b>\n\n"
+                            f"{'📺' if ftype == 'series' else '🎬'} <b>Title:</b> <code>{html.escape(str(ftitle))}</code> ({html.escape(str(fyear))})\n"
+                            f"📢 <b>Channel:</b> <code>{channel_id}</code>{link_info}",
+                            parse_mode=enums.ParseMode.HTML,
+                            disable_web_page_preview=True
+                        )
+                    else:
+                        return await status_msg.edit_text("❌ <b>Failed to post announcement.</b> Please ensure the bot is an admin in the channel.", parse_mode=enums.ParseMode.HTML)
+                else:
+                    btns = []
+                    for ftype, fid, ftitle, fyear in super_matches[:10]:
+                        icon = "📺" if ftype == "series" else "🎬"
+                        y_disp = f" ({fyear})" if fyear and fyear != "N/A" else ""
+                        btns.append([InlineKeyboardButton(f"{icon} {ftitle}{y_disp}", callback_data=f"mano_pick#{ftype}#{fid}")])
+                    return await status_msg.edit_text(
+                        f"📢 <b>Multiple Super Filters found for '<code>{html.escape(query_arg)}</code>':</b>\n\nSelect which one to announce:",
+                        reply_markup=InlineKeyboardMarkup(btns),
+                        parse_mode=enums.ParseMode.HTML
+                    )
+        except Exception as s_err:
+            logger.warning(f"[ANO SUPER SEARCH ERROR] {s_err}")
+
+        # 2. Fallback to Normal Filter search if not in Super Filter
         from database.ia_filterdb import get_search_results
         files, _, _ = await get_search_results(chat_id=0, query=query_arg, max_results=50, filter=True)
         if not files:
@@ -6149,6 +6187,69 @@ async def cmd_normal_filter_announce(client: Client, message: Message):
             return await status_msg.edit_text("❌ <b>Failed to post announcement.</b> Please ensure the bot is an admin in the channel.", parse_mode=enums.ParseMode.HTML)
 
     # Mode B: User replied to a details card
+    # 0. Check if replied message is a Super Movie / Super Series card first
+    super_type = None
+    super_id = None
+    reply_msg_key = f"{reply_to.chat.id}-{reply_to.id}"
+
+    if reply_to.reply_markup and reply_to.reply_markup.inline_keyboard:
+        for row in reply_to.reply_markup.inline_keyboard:
+            for btn in row:
+                cb = getattr(btn, "callback_data", "") or ""
+                url = getattr(btn, "url", "") or ""
+                if cb.startswith(("sug_mov#", "emov#ano#", "emovie_select#")):
+                    super_type = "movie"
+                    super_id = cb.split("#")[-1] if cb.startswith("emovie_select#") else cb.split("#")[1]
+                    break
+                elif cb.startswith(("sug_ser#", "edser#ano#", "ser_lang#", "ser_season#", "ser_qual#", "ser_back#")):
+                    super_type = "series"
+                    super_id = cb.split("#")[1]
+                    break
+                elif cb.startswith("cs#"):
+                    c_parts = cb.split("#")
+                    if len(c_parts) >= 3 and c_parts[1] in ("movie", "series"):
+                        super_type = c_parts[1]
+                        super_id = c_parts[2]
+                        break
+                elif cb.startswith(("mvlang#", "movie_lang#", "mvqual#", "movie_quality#", "mvsub#", "movie_sub#", "mvback#", "movie_back#")):
+                    m_key = cb.split("#")[1]
+                    m_state = getattr(temp, "MOVIE_STATE", {}).get(m_key) or getattr(temp, "MOVIE_STATE", {}).get(reply_msg_key)
+                    if m_state and m_state.get("movie_id"):
+                        super_type = "movie"
+                        super_id = str(m_state["movie_id"])
+                        break
+                elif "start=movie_" in url:
+                    super_type = "movie"
+                    super_id = url.split("start=movie_", 1)[1].split("&")[0].strip()
+                    break
+                elif "start=series_" in url:
+                    super_type = "series"
+                    super_id = url.split("start=series_", 1)[1].split("&")[0].strip()
+                    break
+            if super_id:
+                break
+
+    if not super_id:
+        m_state = getattr(temp, "MOVIE_STATE", {}).get(reply_msg_key)
+        if m_state and m_state.get("movie_id"):
+            super_type = "movie"
+            super_id = str(m_state["movie_id"])
+
+    if super_type and super_id:
+        from plugins.series import announce_filter_created
+        ok = await announce_filter_created(client, filter_type=super_type, filter_id=str(super_id), force=True)
+        if ok:
+            post_link = f"https://t.me/c/{str(channel_id).replace('-100', '')}" if str(channel_id).startswith("-100") else ""
+            link_info = f"\n🔗 <a href='{post_link}'>View Channel</a>" if post_link else ""
+            return await message.reply_text(
+                f"✅ <b>Super Filter Announcement posted successfully!</b>\n\n"
+                f"📢 <b>Channel:</b> <code>{channel_id}</code>{link_info}",
+                parse_mode=enums.ParseMode.HTML,
+                disable_web_page_preview=True
+            )
+        else:
+            return await message.reply_text("❌ <b>Failed to post announcement.</b> Please ensure the bot is an admin in the channel.", parse_mode=enums.ParseMode.HTML)
+
     # 1. Extract norm_group_id from replied message's inline keyboard or callback_data
     norm_group_id = None
     group_data = None
@@ -6282,6 +6383,48 @@ async def cmd_normal_filter_announce(client: Client, message: Message):
         parse_mode=enums.ParseMode.HTML,
         disable_web_page_preview=True
     )
+
+
+@Client.on_callback_query(filters.regex(r"^mano_pick#"), group=-15)
+async def cb_manual_ano_pick(client: Client, query: CallbackQuery):
+    from info import ADMINS, AUTH_USERS
+    uid = query.from_user.id if query.from_user else 0
+    is_authorized = False
+    try:
+        from plugins.series import _is_admin
+        is_authorized = _is_admin(uid)
+    except Exception:
+        pass
+    if not is_authorized:
+        admin_set = set(ADMINS or []) | set(AUTH_USERS or [])
+        if uid in admin_set or str(uid) in [str(x) for x in admin_set]:
+            is_authorized = True
+    if not is_authorized:
+        return await query.answer("❌ Not authorized.", show_alert=True)
+
+    parts = query.data.split("#")
+    if len(parts) < 3:
+        return await query.answer("❌ Invalid selection.", show_alert=True)
+    ftype, fid = parts[1], parts[2]
+    await query.answer("📢 Sending announcement...")
+
+    from database.series_db import get_announcement_channel
+    from plugins.series import announce_filter_created
+    channel_id = await get_announcement_channel()
+    if not channel_id:
+        return await query.message.edit_text("⚠️ <b>Announcement channel is not configured!</b>", parse_mode=enums.ParseMode.HTML)
+
+    ok = await announce_filter_created(client, filter_type=ftype, filter_id=str(fid), force=True)
+    if ok:
+        post_link = f"https://t.me/c/{str(channel_id).replace('-100', '')}" if str(channel_id).startswith("-100") else ""
+        link_info = f"\n🔗 <a href='{post_link}'>View Channel</a>" if post_link else ""
+        return await query.message.edit_text(
+            f"✅ <b>Super Filter Announcement posted successfully!</b>\n\n"
+            f"📢 <b>Channel:</b> <code>{channel_id}</code>{link_info}",
+            parse_mode=enums.ParseMode.HTML,
+            disable_web_page_preview=True
+        )
+    return await query.message.edit_text("❌ <b>Failed to post announcement.</b> Please ensure the bot is an admin in the channel.", parse_mode=enums.ParseMode.HTML)
 
 
 async def dispatch_normal_filter_announcement(client: Client, title: str, year: str, channel_id: int | str) -> bool:
@@ -7217,6 +7360,7 @@ def register_normal_filter_handlers(child_bot: Client) -> int:
     child_bot.add_handler(CallbackQueryHandler(cb_norm_disclaimer, filters.regex(r"^norm_disc")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_norm_get_all_file, filters.regex(r"^norm_getall#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_norm_stop_files, filters.regex(r"^norm_stop#")), group=0)
+    child_bot.add_handler(CallbackQueryHandler(cb_manual_ano_pick, filters.regex(r"^mano_pick#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(english_only_reason_alert, filters.regex(r"^english_only_reason$")), group=0)
     child_bot.add_handler(CallbackQueryHandler(not_in_db_reason_alert, filters.regex(r"^not_in_db_reason$")), group=0)
 
