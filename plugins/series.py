@@ -2718,10 +2718,6 @@ async def cmd_series_menu(client: Client, message: Message):
     temp.AUTO_SERIES.pop(uid, None)
     temp.SERIES_WIZARD.pop(uid, None)
 
-    from database.series_db import is_super_filter_enabled
-    is_sf = await is_super_filter_enabled()
-    sf_btn_text = "⚡ Super Filter: 🟢 ON" if is_sf else "⚡ Super Filter: 🔴 OFF"
-
     markup = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("📝 Manual Adding", callback_data="sw#start_manual"),
@@ -2729,9 +2725,6 @@ async def cmd_series_menu(client: Client, message: Message):
         ],
         [
             InlineKeyboardButton("🎬 Auto Movie Add", callback_data="sw#start_auto_movie")
-        ],
-        [
-            InlineKeyboardButton(sf_btn_text, callback_data="sw#toggle_super_filter")
         ]
     ])
     await message.reply_text(
@@ -3709,10 +3702,51 @@ def build_announcement_download_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
+def _get_announcement_clients_and_tokens(client=None, bot_token: str = None) -> tuple[list, list[str]]:
+    """Collect deduplicated candidate Pyrogram clients and Bot API tokens for announcement channel posting."""
+    import info
+    from utils import get_all_delivery_bots
+
+    clients = []
+    seen_cids = set()
+    candidates = [
+        client,
+        getattr(temp, "BOT", None),
+        getattr(temp, "MAIN_BOT", None),
+        getattr(temp, "CHILD_BOT", None),
+        *(get_all_delivery_bots() or [])
+    ]
+    for c in candidates:
+        if not c:
+            continue
+        obj_id = id(c)
+        if obj_id not in seen_cids:
+            seen_cids.add(obj_id)
+            clients.append(c)
+
+    tokens = []
+    seen_toks = set()
+    def _add_tok(tok):
+        if tok and str(tok).strip() and str(tok).strip() not in seen_toks:
+            seen_toks.add(str(tok).strip())
+            tokens.append(str(tok).strip())
+
+    _add_tok(bot_token)
+    for c in clients:
+        _add_tok(getattr(c, "bot_token", None) or getattr(c, "_bot_token", None))
+    for dinfo in (getattr(temp, "DELIVERY_BOT_INFO", {}) or {}).values():
+        if isinstance(dinfo, dict):
+            _add_tok(dinfo.get("token"))
+    _add_tok(getattr(info, "BOT_TOKEN", ""))
+    _add_tok(os.environ.get("BOT_TOKEN", ""))
+    _add_tok(getattr(temp, "BOT_TOKEN", ""))
+    return clients, tokens
+
+
 async def send_announcement_sticker(client: Client, chat_id: int | str, sticker_id: str = None) -> bool:
     """
     Sends the configured divider sticker to the announcement channel.
-    Uses Pyrogram client first, then falls back to Main Bot or Bot API HTTP.
+    Tries all available Pyrogram clients and Bot API tokens.
     """
     import info
     stk_id = sticker_id or getattr(info, "ANNOUNCEMENT_STICKER_ID", "CAACAgUAAxkBAAESMk5q9hkLY_fO05bJ3hVEUlQBT--WSwAC8QIAAudAgFUqxt2NVqeaJT0E")
@@ -3720,48 +3754,34 @@ async def send_announcement_sticker(client: Client, chat_id: int | str, sticker_
         return False
 
     cid = int(chat_id) if str(chat_id).lstrip("-").isdigit() else str(chat_id)
+    clients, tokens = _get_announcement_clients_and_tokens(client=client)
 
-    # 1. Try via current Client
-    if client:
+    for c in clients:
         try:
-            await client.send_sticker(chat_id=cid, sticker=stk_id)
+            await c.send_sticker(chat_id=cid, sticker=stk_id)
             logger.info(f"[ANNOUNCEMENT STICKER] Sent via Pyrogram to {cid}")
             return True
         except Exception as pe:
             logger.warning(f"[ANNOUNCEMENT STICKER PYROGRAM FAILED] {pe}")
 
-    # Fallback to Main Bot client if client was not main bot
-    main_bot = getattr(temp, "BOT", None)
-    if main_bot and main_bot != client:
-        try:
-            await main_bot.send_sticker(chat_id=cid, sticker=stk_id)
-            logger.info(f"[ANNOUNCEMENT STICKER] Sent via Main Bot to {cid}")
-            return True
-        except Exception as me:
-            logger.warning(f"[ANNOUNCEMENT STICKER MAIN BOT FAILED] {me}")
-
-    # 2. Fallback via Telegram Bot API HTTP sendSticker
     try:
         import aiohttp
-        bot_tok = (
-            getattr(client, "bot_token", None)
-            or getattr(client, "_bot_token", None)
-            or getattr(info, "BOT_TOKEN", "")
-            or os.environ.get("BOT_TOKEN", "")
-        )
-        if bot_tok:
-            async with aiohttp.ClientSession() as sess:
-                url = f"https://api.telegram.org/bot{bot_tok}/sendSticker"
-                payload = {"chat_id": cid, "sticker": stk_id}
-                async with sess.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                    data = await resp.json()
-                    if data.get("ok"):
-                        logger.info(f"[ANNOUNCEMENT STICKER] Sent via Bot API HTTP to {cid}")
-                        return True
-                    else:
-                        logger.warning(f"[ANNOUNCEMENT STICKER HTTP ERROR] {data.get('description')}")
+        async with aiohttp.ClientSession() as sess:
+            for bot_tok in tokens:
+                try:
+                    url = f"https://api.telegram.org/bot{bot_tok}/sendSticker"
+                    payload = {"chat_id": cid, "sticker": stk_id}
+                    async with sess.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                        data = await resp.json()
+                        if data.get("ok"):
+                            logger.info(f"[ANNOUNCEMENT STICKER] Sent via Bot API HTTP to {cid}")
+                            return True
+                        else:
+                            logger.warning(f"[ANNOUNCEMENT STICKER HTTP ERROR] {data.get('description')}")
+                except Exception as he:
+                    logger.warning(f"[ANNOUNCEMENT STICKER HTTP EXCEPTION] {he}")
     except Exception as he:
-        logger.warning(f"[ANNOUNCEMENT STICKER HTTP EXCEPTION] {he}")
+        logger.warning(f"[ANNOUNCEMENT STICKER HTTP SESSION ERROR] {he}")
 
     return False
 
@@ -3775,69 +3795,87 @@ async def send_announcement_media(
 ):
     """
     Sends announcement message with media (photo/video/animation/document) and caption + inline button attached,
-    falling back to text message if media is unavailable or fails.
+    falling back across available bot clients, default poster, and text message if media or permissions fail.
     """
-    sent_msg = None
-    if media:
-        m_str = str(media).lower()
+    import info
+    clients, _ = _get_announcement_clients_and_tokens(client=client)
+    default_poster = getattr(info, "DEFAULT_POSTER", None) or "https://files.catbox.moe/zck4ym.jpg"
 
-        if m_str.endswith((".mp4", ".mkv", ".mov", ".webm")):
-            try:
-                sent_msg = await client.send_video(
-                    chat_id=chat_id,
-                    video=media,
-                    caption=caption,
-                    reply_markup=reply_markup,
-                    parse_mode=enums.ParseMode.HTML
-                )
-            except Exception as e:
-                logger.warning(f"[ANNOUNCEMENT VIDEO FAILED] {e} - falling back")
-
-        elif m_str.endswith(".gif"):
-            try:
-                sent_msg = await client.send_animation(
-                    chat_id=chat_id,
-                    animation=media,
-                    caption=caption,
-                    reply_markup=reply_markup,
-                    parse_mode=enums.ParseMode.HTML
-                )
-            except Exception as e:
-                logger.warning(f"[ANNOUNCEMENT ANIMATION FAILED] {e} - falling back")
-
-        else:
-            # Try photo first
-            try:
-                sent_msg = await client.send_photo(
-                    chat_id=chat_id,
-                    photo=media,
-                    caption=caption,
-                    reply_markup=reply_markup,
-                    parse_mode=enums.ParseMode.HTML
-                )
-            except Exception as pe:
-                logger.warning(f"[ANNOUNCEMENT PHOTO FAILED] {pe} - trying document")
+    for c in clients:
+        sent_msg = None
+        if media:
+            m_str = str(media).lower()
+            if m_str.endswith((".mp4", ".mkv", ".mov", ".webm")):
                 try:
-                    sent_msg = await client.send_document(
+                    sent_msg = await c.send_video(
                         chat_id=chat_id,
-                        document=media,
+                        video=media,
                         caption=caption,
                         reply_markup=reply_markup,
                         parse_mode=enums.ParseMode.HTML
                     )
-                except Exception as de:
-                    logger.warning(f"[ANNOUNCEMENT DOCUMENT FAILED] {de}")
+                except Exception as e:
+                    logger.warning(f"[ANNOUNCEMENT VIDEO FAILED] {e} - falling back")
+            elif m_str.endswith(".gif"):
+                try:
+                    sent_msg = await c.send_animation(
+                        chat_id=chat_id,
+                        animation=media,
+                        caption=caption,
+                        reply_markup=reply_markup,
+                        parse_mode=enums.ParseMode.HTML
+                    )
+                except Exception as e:
+                    logger.warning(f"[ANNOUNCEMENT ANIMATION FAILED] {e} - falling back")
+            else:
+                try:
+                    sent_msg = await c.send_photo(
+                        chat_id=chat_id,
+                        photo=media,
+                        caption=caption,
+                        reply_markup=reply_markup,
+                        parse_mode=enums.ParseMode.HTML
+                    )
+                except Exception as pe:
+                    logger.warning(f"[ANNOUNCEMENT PHOTO FAILED] {pe} - trying default poster/document")
+                    if str(media) != str(default_poster):
+                        try:
+                            sent_msg = await c.send_photo(
+                                chat_id=chat_id,
+                                photo=default_poster,
+                                caption=caption,
+                                reply_markup=reply_markup,
+                                parse_mode=enums.ParseMode.HTML
+                            )
+                        except Exception:
+                            pass
+                    if not sent_msg:
+                        try:
+                            sent_msg = await c.send_document(
+                                chat_id=chat_id,
+                                document=media,
+                                caption=caption,
+                                reply_markup=reply_markup,
+                                parse_mode=enums.ParseMode.HTML
+                            )
+                        except Exception as de:
+                            logger.warning(f"[ANNOUNCEMENT DOCUMENT FAILED] {de}")
 
-    if not sent_msg:
-        # Fallback to text message
-        sent_msg = await client.send_message(
-            chat_id=chat_id,
-            text=caption,
-            reply_markup=reply_markup,
-            parse_mode=enums.ParseMode.HTML
-        )
+        if not sent_msg:
+            try:
+                sent_msg = await c.send_message(
+                    chat_id=chat_id,
+                    text=caption,
+                    reply_markup=reply_markup,
+                    parse_mode=enums.ParseMode.HTML
+                )
+            except Exception as me:
+                logger.warning(f"[ANNOUNCEMENT TEXT SEND FAILED via client] {me}")
 
-    return sent_msg
+        if sent_msg:
+            return sent_msg
+
+    return None
 
 
 async def send_styled_announcement_via_bot_api(
@@ -3852,38 +3890,25 @@ async def send_styled_announcement_via_bot_api(
 ) -> dict | None:
     """
     Directly posts the announcement via Telegram Bot API HTTP endpoint (sendPhoto / sendVideo / sendAnimation / sendMessage)
-    with reply_markup containing {"style": "primary"}. This ensures the message is created WITH the primary blue button
-    immediately in a single atomic request without needing post-edits.
+    with reply_markup containing {"style": "primary"}. Tries all available bot tokens and falls back to default poster or text.
     """
     import aiohttp
     import info
 
-    bot_tok = (
-        bot_token
-        or getattr(client, "bot_token", None)
-        or getattr(client, "_bot_token", None)
-        or getattr(info, "BOT_TOKEN", "")
-        or os.environ.get("BOT_TOKEN", "")
-        or getattr(temp, "BOT_TOKEN", "")
-    )
-
-    if not bot_tok:
+    _, tokens = _get_announcement_clients_and_tokens(client=client, bot_token=bot_token)
+    if not tokens:
         logger.error(f"[TELEGRAM BUTTON STYLE API] BOT_TOKEN missing for direct send. chat_id={chat_id}")
         return None
 
     btn_text = button_text or getattr(info, "ANNOUNCEMENT_DOWNLOAD_BUTTON_TEXT", "ԃσɯɳʅσαԃ ɱσʋιҽ")
     btn_style = style or getattr(info, "ANNOUNCEMENT_DOWNLOAD_BUTTON_STYLE", "primary")
+    default_poster = getattr(info, "DEFAULT_POSTER", None) or "https://files.catbox.moe/zck4ym.jpg"
 
-    reply_markup = {
-        "inline_keyboard": [
-            [
-                {
-                    "text": btn_text,
-                    "url": download_url,
-                    "style": btn_style
-                }
-            ]
-        ]
+    styled_markup = {
+        "inline_keyboard": [[{"text": btn_text, "url": download_url, "style": btn_style}]]
+    } if download_url else None
+    plain_markup = {
+        "inline_keyboard": [[{"text": btn_text, "url": download_url}]]
     } if download_url else None
 
     logger.info(
@@ -3895,74 +3920,54 @@ async def send_styled_announcement_via_bot_api(
 
     cid = int(chat_id) if str(chat_id).lstrip("-").isdigit() else str(chat_id)
 
-    # Determine method and payload
+    attempts = []
     m_str = str(media or "").strip().lower()
-    if media and (m_str.startswith("http://") or m_str.startswith("https://") or (len(str(media)) > 20 and not m_str.startswith(("/", "\\")))):
+    is_valid_media = bool(media and (m_str.startswith("http://") or m_str.startswith("https://") or (len(str(media)) > 20 and not m_str.startswith(("/", "\\")))))
+    if is_valid_media:
         if m_str.endswith((".mp4", ".mkv", ".mov", ".webm")):
-            method = "sendVideo"
-            payload = {
-                "chat_id": cid,
-                "video": str(media),
-                "caption": caption,
-                "parse_mode": "HTML"
-            }
+            attempts.append(("sendVideo", {"chat_id": cid, "video": str(media), "caption": caption, "parse_mode": "HTML"}))
         elif m_str.endswith(".gif"):
-            method = "sendAnimation"
-            payload = {
-                "chat_id": cid,
-                "animation": str(media),
-                "caption": caption,
-                "parse_mode": "HTML"
-            }
+            attempts.append(("sendAnimation", {"chat_id": cid, "animation": str(media), "caption": caption, "parse_mode": "HTML"}))
         else:
-            method = "sendPhoto"
-            payload = {
-                "chat_id": cid,
-                "photo": str(media),
-                "caption": caption,
-                "parse_mode": "HTML"
-            }
-    else:
-        method = "sendMessage"
-        payload = {
-            "chat_id": cid,
-            "text": caption,
-            "parse_mode": "HTML"
-        }
+            attempts.append(("sendPhoto", {"chat_id": cid, "photo": str(media), "caption": caption, "parse_mode": "HTML"}))
+    if str(media or "").strip() != str(default_poster):
+        attempts.append(("sendPhoto", {"chat_id": cid, "photo": default_poster, "caption": caption, "parse_mode": "HTML"}))
+    attempts.append(("sendMessage", {"chat_id": cid, "text": caption, "parse_mode": "HTML"}))
 
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-
-    api_url = f"https://api.telegram.org/bot{bot_tok}/{method}"
-
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(api_url, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                status = resp.status
-                res_json = await resp.json()
-                telegram_ok = res_json.get("ok", False)
-                telegram_desc = res_json.get("description", "Success" if telegram_ok else "Unknown error")
-
-                logger.info(
-                    f"[TELEGRAM BUTTON STYLE API]\n"
-                    f"method={method}\n"
-                    f"chat_id={cid}\n"
-                    f"status={status}\n"
-                    f"ok={telegram_ok}\n"
-                    f"description={telegram_desc}\n"
-                    f"style={btn_style}\n"
-                    f"payload={payload}"
-                )
-
-                if telegram_ok:
-                    logger.info(f"[ANNOUNCEMENT BUTTON STYLE SUCCESS] method={method} style={btn_style} msg_id={res_json.get('result', {}).get('message_id')}")
-                    return res_json
-                else:
-                    logger.warning(f"[TELEGRAM BUTTON STYLE API REJECTED] method={method} status={status} description={telegram_desc}")
-                    return None
-    except Exception as e:
-        logger.error(f"[TELEGRAM BUTTON STYLE API ERROR] method={method} error={e}")
-        return None
+    async with aiohttp.ClientSession() as session:
+        for bot_tok in tokens:
+            token_perm_denied = False
+            for method, base_payload in attempts:
+                if token_perm_denied:
+                    break
+                for mk_variant in ([styled_markup, plain_markup] if styled_markup else [None]):
+                    payload = dict(base_payload)
+                    if mk_variant:
+                        payload["reply_markup"] = mk_variant
+                    api_url = f"https://api.telegram.org/bot{bot_tok}/{method}"
+                    try:
+                        async with session.post(api_url, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                            status = resp.status
+                            res_json = await resp.json()
+                            telegram_ok = res_json.get("ok", False)
+                            telegram_desc = res_json.get("description", "Success" if telegram_ok else "Unknown error")
+                            if telegram_ok:
+                                logger.info(f"[ANNOUNCEMENT BUTTON STYLE SUCCESS] method={method} style={btn_style} msg_id={res_json.get('result', {}).get('message_id')}")
+                                res_json["_used_bot_token"] = bot_tok
+                                return res_json
+                            logger.warning(f"[TELEGRAM BUTTON STYLE API REJECTED] method={method} status={status} description={telegram_desc}")
+                            desc_low = str(telegram_desc).lower()
+                            if status in (401, 403) or any(x in desc_low for x in ("chat not found", "not enough rights", "not a member", "kicked", "forbidden", "need administrator rights", "unauthorized")):
+                                token_perm_denied = True
+                                break
+                            # Only retry plain_markup if style/button itself caused rejection; otherwise move to fallback media/text
+                            if mk_variant is styled_markup and any(x in desc_low for x in ("style", "reply_markup", "button")):
+                                continue
+                            break
+                    except Exception as e:
+                        logger.error(f"[TELEGRAM BUTTON STYLE API ERROR] method={method} error={e}")
+                        break
+    return None
 
 
 async def apply_telegram_bot_api_reply_markup(
@@ -4306,6 +4311,7 @@ async def announce_filter_created(client: Client, filter_type: str = "series", f
         if sent_msg:
             if download_url:
                 api_success = False
+                send_client = getattr(sent_msg, "_client", None) or client
                 try:
                     res = await apply_telegram_bot_api_reply_markup(
                         chat_id=cid_int,
@@ -4314,7 +4320,7 @@ async def announce_filter_created(client: Client, filter_type: str = "series", f
                         existing_markup=None,
                         style=btn_style,
                         button_text=btn_text,
-                        client=client
+                        client=send_client
                     )
                     api_success = res.get("ok", False)
                 except Exception as api_err:
@@ -4322,14 +4328,17 @@ async def announce_filter_created(client: Client, filter_type: str = "series", f
 
                 # If Bot API call was not successful, attach Pyrogram markup
                 if not api_success:
-                    try:
-                        await client.edit_message_reply_markup(
-                            chat_id=cid_int,
-                            message_id=sent_msg.id,
-                            reply_markup=markup
-                        )
-                    except Exception as pe:
-                        logger.warning(f"[FALLBACK PYROGRAM MARKUP FAILED] {pe}")
+                    markup_client = getattr(sent_msg, "_client", None) or client
+                    for mc in ([markup_client] + _get_announcement_clients_and_tokens(client=client)[0]):
+                        try:
+                            await mc.edit_message_reply_markup(
+                                chat_id=cid_int,
+                                message_id=sent_msg.id,
+                                reply_markup=markup
+                            )
+                            break
+                        except Exception as pe:
+                            logger.warning(f"[FALLBACK PYROGRAM MARKUP FAILED] {pe}")
 
             await save_announcement(
                 filter_id=str(filter_id),
@@ -4750,10 +4759,12 @@ async def cb_edser(client: Client, query: CallbackQuery):
 
 @Client.on_callback_query(filters.regex(r"^(?:emovie_select|edmov|emov)#"))
 async def cb_movie_management(client: Client, query: CallbackQuery):
-    try:
-        await query.answer("Opening Movie...")
-    except Exception:
-        pass
+    data = query.data
+    if not data.startswith("emov#ano#"):
+        try:
+            await query.answer("Opening Movie...")
+        except Exception:
+            pass
 
     uid = query.from_user.id
     is_admin = False
@@ -4765,7 +4776,6 @@ async def cb_movie_management(client: Client, query: CallbackQuery):
     if not is_admin:
         return await query.answer("❌ You are not authorized.", show_alert=True)
 
-    data = query.data
     from database.series_db import super_movies_col, get_super_movie, sync_existing_movie_filter, delete_announcement
     from bson import ObjectId
 
@@ -4778,6 +4788,7 @@ async def cb_movie_management(client: Client, query: CallbackQuery):
         success = await announce_filter_created(client, filter_type="movie", filter_id=str(movie_id), force=True)
         if success:
             await query.answer("📢 Movie announcement sent successfully!", show_alert=True)
+            await query.message.reply_text("✅ <b>Movie announcement sent successfully.</b>", parse_mode=enums.ParseMode.HTML)
         else:
             await query.answer("❌ Failed to send announcement or channel not configured.", show_alert=True)
         return
@@ -6722,6 +6733,11 @@ async def _handle_incoming_media_for_movie(client: Client, message: Message, uid
             {"$addToSet": {"file_ids": f_doc["file_id"]}}
         )
         logger.info("[AUTO MOVIE BATCH] SAVE COMPLETE")
+        try:
+            from database.series_db import schedule_delayed_filter_announcement
+            await schedule_delayed_filter_announcement(filter_type="movie", filter_id=str(movie_id), delay=60)
+        except Exception as ae:
+            logger.warning(f"[AUTO MOVIE BATCH ANNOUNCEMENT ERROR] {ae}")
 
     bdata["files_added"] = bdata.get("files_added", 0) + 1
     temp.AUTO_MOVIE_BATCH[uid] = bdata
@@ -6886,32 +6902,6 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
 
     data = query.data
     chat_id = query.message.chat.id if query.message and query.message.chat else uid
-
-    if data == "sw#toggle_super_filter":
-        from database.series_db import is_super_filter_enabled, set_super_filter_enabled
-        current = await is_super_filter_enabled()
-        new_val = not current
-        await set_super_filter_enabled(new_val)
-        status_str = "ENABLED (ON) 🟢" if new_val else "DISABLED (OFF) 🔴"
-        await query.answer(f"⚡ Super Filter is now {status_str}!", show_alert=True)
-        sf_btn_text = "⚡ Super Filter: 🟢 ON" if new_val else "⚡ Super Filter: 🔴 OFF"
-        markup = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("📝 Manual Adding", callback_data="sw#start_manual"),
-                InlineKeyboardButton("📺 Auto S Add", callback_data="sw#start_auto")
-            ],
-            [
-                InlineKeyboardButton("🎬 Auto Movie Add", callback_data="sw#start_auto_movie")
-            ],
-            [
-                InlineKeyboardButton(sf_btn_text, callback_data="sw#toggle_super_filter")
-            ]
-        ])
-        try:
-            await query.message.edit_reply_markup(reply_markup=markup)
-        except Exception:
-            pass
-        return
 
     if data == "sw#start_manual":
         clear_wizard_session(uid)
@@ -8348,6 +8338,11 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
                 "created_by": uid
             })
             logger.info(f"[SERIES SEARCH VERIFY] name={wiz['name']} series_id={series_id}")
+            try:
+                from database.series_db import schedule_delayed_filter_announcement
+                await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=60)
+            except Exception as ae:
+                logger.warning(f"[MANUAL SERIES CREATE ANNOUNCEMENT ERROR] {ae}")
             clear_wizard_session(uid)
             temp.SERIES_WIZARD.pop(uid, None)
             return await query.message.edit_text(
@@ -9356,7 +9351,10 @@ async def render_series_direct(client: Client, message: Message, series_doc: dic
         if sent_p:
             BUTTON_OWNERS[f"{sent_p.chat.id}-{sent_p.id}"] = real_user_id
             BUTTON_OWNERS[key] = real_user_id
-            temp.SERIES_STATE[f"{sent_p.chat.id}-{sent_p.id}"] = temp.SERIES_STATE[key]
+            if not hasattr(temp, "SERIES_STATE") or not isinstance(temp.SERIES_STATE, dict):
+                temp.SERIES_STATE = {}
+            if key in temp.SERIES_STATE:
+                temp.SERIES_STATE[f"{sent_p.chat.id}-{sent_p.id}"] = temp.SERIES_STATE[key]
             logger.info(f"[SERIES OWNER REGISTER] key={sent_p.chat.id}-{sent_p.id} owner={real_user_id}")
             schedule_filter_message_delete(client, sent_p.chat.id, sent_p.id, 180 if sent_p.chat.id < 0 else 600)
             asyncio.create_task(apply_pm_styled_reply_markup(client, sent_p.chat.id, sent_p.id, markup))
@@ -9376,7 +9374,10 @@ async def render_series_direct(client: Client, message: Message, series_doc: dic
     if sent_t:
         BUTTON_OWNERS[f"{sent_t.chat.id}-{sent_t.id}"] = real_user_id
         BUTTON_OWNERS[key] = real_user_id
-        temp.SERIES_STATE[f"{sent_t.chat.id}-{sent_t.id}"] = temp.SERIES_STATE[key]
+        if not hasattr(temp, "SERIES_STATE") or not isinstance(temp.SERIES_STATE, dict):
+            temp.SERIES_STATE = {}
+        if key in temp.SERIES_STATE:
+            temp.SERIES_STATE[f"{sent_t.chat.id}-{sent_t.id}"] = temp.SERIES_STATE[key]
         logger.info(f"[SERIES OWNER REGISTER] key={sent_t.chat.id}-{sent_t.id} owner={real_user_id}")
         schedule_filter_message_delete(client, sent_t.chat.id, sent_t.id, 180 if sent_t.chat.id < 0 else 600)
         asyncio.create_task(apply_pm_styled_reply_markup(client, sent_t.chat.id, sent_t.id, markup))
@@ -9629,9 +9630,9 @@ async def process_series_search(client: Client, message: Message, query_text: st
 async def process_series_deeplink(client: Client, message: Message, series_key: str) -> bool:
     """
     Handles /start series_{series_id/series_key} deep link in PM.
-    Directly renders the authoritative 'Get All File' details poster in PM with [ ⌯⌲ Get All File ] button.
+    Directly renders the Super Filter Series UI (language selection -> season -> quality -> files).
     """
-    from database.series_db import get_series, get_series_by_key, series_col, sfiles_col
+    from database.series_db import get_series, get_series_by_key, series_col
     from bson import ObjectId
 
     series_doc = await get_series(series_key)
@@ -9648,44 +9649,15 @@ async def process_series_deeplink(client: Client, message: Message, series_key: 
         await message.reply_text("<b>❌ Requested series filter was not found or has been removed.</b>")
         return False
     u_id = message.from_user.id if message.from_user else (message.chat.id if message.chat else 0)
-
-    series_id = str(series_doc["_id"])
-    norm_group_id = f"s_{series_id}"
-
-    try:
-        s_cursor = sfiles_col.find({
-            "$or": [
-                {"series_id": series_id},
-                {"series_id": ObjectId(series_id)} if ObjectId.is_valid(series_id) else {"series_id": series_id}
-            ]
-        })
-        s_files = await s_cursor.to_list(length=1000)
-    except Exception:
-        s_files = []
-    file_ids = [str(f.get("file_id")) for f in s_files if f.get("file_id")]
-
-    group_data = {
-        "group_id": norm_group_id,
-        "title": series_doc.get("name") or series_doc.get("title") or "Series",
-        "year": str(series_doc.get("year", "N/A")),
-        "poster": series_doc.get("poster"),
-        "is_series": True,
-        "file_ids": file_ids,
-        "files": s_files,
-        "user_id": u_id
-    }
-
-    from plugins.pm_filter import send_get_all_file_poster_in_pm
-    return await send_get_all_file_poster_in_pm(client, user_id=u_id, group_data=group_data, norm_group_id=norm_group_id, message=message)
+    return await render_series_direct(client, message, series_doc, user_id=u_id)
 
 
 async def process_movie_deeplink(client: Client, message: Message, movie_key: str) -> bool:
     """
     Handles /start movie_{movie_id} deep link in PM.
-    Directly renders the authoritative 'Get All File' details poster in PM with [ ⌯⌲ Get All File ] button.
+    Directly renders the Super Filter Movie UI (language selection -> quality -> files).
     """
     from database.series_db import get_super_movie, super_movies_col
-    from database.ia_filterdb import get_bulk_file_details
     from bson import ObjectId
 
     movie_doc = await get_super_movie(movie_key)
@@ -9700,26 +9672,7 @@ async def process_movie_deeplink(client: Client, message: Message, movie_key: st
         await message.reply_text("<b>❌ Requested movie filter was not found or has been removed.</b>")
         return False
     u_id = message.from_user.id if message.from_user else (message.chat.id if message.chat else 0)
-
-    movie_id = str(movie_doc["_id"])
-    norm_group_id = f"m_{movie_id}"
-    file_ids = movie_doc.get("file_ids", [])
-    file_map = await get_bulk_file_details(file_ids) if file_ids else {}
-    files = [file_map[fid] for fid in file_ids if fid in file_map]
-
-    group_data = {
-        "group_id": norm_group_id,
-        "title": movie_doc.get("title") or movie_doc.get("name") or "Movie",
-        "year": str(movie_doc.get("year", "N/A")),
-        "poster": movie_doc.get("poster"),
-        "is_series": False,
-        "file_ids": file_ids,
-        "files": files,
-        "user_id": u_id
-    }
-
-    from plugins.pm_filter import send_get_all_file_poster_in_pm
-    return await send_get_all_file_poster_in_pm(client, user_id=u_id, group_data=group_data, norm_group_id=norm_group_id, message=message)
+    return await render_super_movie_direct(client, message, movie_doc, user_id=u_id)
 
 
 # ─── SERIES FILTER NAVIGATION CALLBACKS (Language -> Season (if multiple) -> Quality -> Delivery) ───
