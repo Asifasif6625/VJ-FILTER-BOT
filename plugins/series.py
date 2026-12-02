@@ -2718,6 +2718,10 @@ async def cmd_series_menu(client: Client, message: Message):
     temp.AUTO_SERIES.pop(uid, None)
     temp.SERIES_WIZARD.pop(uid, None)
 
+    from database.series_db import is_group_ephemeral_mode
+    is_ephem = await is_group_ephemeral_mode()
+    ephem_btn_text = "👁 Group Only Sender Can See: 🟢 ON" if is_ephem else "👁 Group Only Sender Can See: 🔴 OFF"
+
     markup = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("📝 Manual Adding", callback_data="sw#start_manual"),
@@ -2725,6 +2729,9 @@ async def cmd_series_menu(client: Client, message: Message):
         ],
         [
             InlineKeyboardButton("🎬 Auto Movie Add", callback_data="sw#start_auto_movie")
+        ],
+        [
+            InlineKeyboardButton(ephem_btn_text, callback_data="sw#toggle_group_ephemeral")
         ]
     ])
     await message.reply_text(
@@ -6903,6 +6910,35 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
     data = query.data
     chat_id = query.message.chat.id if query.message and query.message.chat else uid
 
+    if data == "sw#toggle_group_ephemeral":
+        from database.series_db import is_group_ephemeral_mode, set_group_ephemeral_mode
+        current = await is_group_ephemeral_mode()
+        new_val = not current
+        await set_group_ephemeral_mode(new_val)
+        status_str = "ENABLED (ON) 🟢" if new_val else "DISABLED (OFF) 🔴"
+        try:
+            await query.answer(f"👁 Group Only-Sender-Visible Mode is now {status_str}!", show_alert=True)
+        except Exception:
+            pass
+        ephem_btn_text = "👁 Group Only Sender Can See: 🟢 ON" if new_val else "👁 Group Only Sender Can See: 🔴 OFF"
+        markup = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("📝 Manual Adding", callback_data="sw#start_manual"),
+                InlineKeyboardButton("📺 Auto S Add", callback_data="sw#start_auto")
+            ],
+            [
+                InlineKeyboardButton("🎬 Auto Movie Add", callback_data="sw#start_auto_movie")
+            ],
+            [
+                InlineKeyboardButton(ephem_btn_text, callback_data="sw#toggle_group_ephemeral")
+            ]
+        ])
+        try:
+            await query.message.edit_reply_markup(reply_markup=markup)
+        except Exception:
+            pass
+        return
+
     if data == "sw#start_manual":
         clear_wizard_session(uid)
         temp.AUTO_MOVIE.pop(uid, None)
@@ -8720,7 +8756,9 @@ async def coming_soon_callback(client: Client, query: CallbackQuery):
     parts = query.data.split("#")
     filter_type = parts[1] if len(parts) > 1 else ""
     filter_id = parts[2] if len(parts) > 2 else ""
-    key = parts[3] if len(parts) > 3 else f"{query.message.chat.id}-{query.message.id}"
+    from utils import extract_query_chat_msg
+    q_cid, q_mid = extract_query_chat_msg(query, parts[3] if len(parts) > 3 else None)
+    key = parts[3] if len(parts) > 3 else f"{q_cid}-{q_mid}"
 
     from plugins.pm_filter import is_button_owner
     is_owner, err_msg = is_button_owner(query, key)
@@ -8749,6 +8787,150 @@ async def coming_soon_callback(client: Client, query: CallbackQuery):
                 return await render_series_direct(client, query.message, series, reply_msg=query.message, user_id=uid)
 
     return await query.answer("File only get after OTT release", show_alert=True)
+
+
+async def _deliver_super_card_message(
+    client: Client,
+    message: Message | None,
+    reply_msg: Message | None,
+    chat_id: int,
+    req_msg_id: int | None,
+    real_user_id: int | None,
+    posters_to_try: list,
+    caption_text: str,
+    markup: InlineKeyboardMarkup,
+    apply_styles: bool = True
+):
+    """
+    Send or edit a Super Filter card (Movie/Series/Suggestion), automatically routing through
+    Telegram Ephemeral Messages ('Only visible to you') when Group Ephemeral Mode is active.
+    Returns the sent/edited Message (or synthetic Message), or None on failure.
+    """
+    from utils import (
+        schedule_filter_message_delete,
+        is_ephemeral_message,
+        should_use_group_ephemeral,
+        send_ephemeral_group_message,
+        edit_ephemeral_group_message
+    )
+
+    if reply_msg:
+        r_cid = getattr(getattr(reply_msg, "chat", None), "id", None) or chat_id
+        r_mid = getattr(reply_msg, "id", None)
+        if r_cid and r_mid and is_ephemeral_message(r_cid, r_mid):
+            p_cand = posters_to_try[0] if posters_to_try else None
+            edited_ok = await edit_ephemeral_group_message(
+                client=client,
+                chat_id=r_cid,
+                message_id=r_mid,
+                receiver_user_id=real_user_id,
+                caption=caption_text,
+                photo=p_cand,
+                reply_markup=markup
+            )
+            if edited_ok:
+                return reply_msg
+
+        try:
+            edited = False
+            if posters_to_try and getattr(reply_msg, "photo", None):
+                for p_cand in posters_to_try:
+                    try:
+                        await reply_msg.edit_media(
+                            media=InputMediaPhoto(media=p_cand, caption=caption_text, parse_mode=enums.ParseMode.HTML),
+                            reply_markup=markup
+                        )
+                        edited = True
+                        break
+                    except Exception as me:
+                        logger.warning(f"[EDIT MEDIA FAILED for {p_cand}] {me}")
+            if not edited:
+                if getattr(reply_msg, "photo", None) or getattr(reply_msg, "caption", None):
+                    try:
+                        await reply_msg.edit_caption(caption=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+                        edited = True
+                    except Exception as ce:
+                        logger.warning(f"[EDIT CAPTION FALLBACK FAILED] {ce}")
+                else:
+                    try:
+                        await reply_msg.edit_text(text=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+                        edited = True
+                    except Exception as te:
+                        logger.warning(f"[EDIT TEXT FALLBACK FAILED] {te}")
+            if edited:
+                schedule_filter_message_delete(client, reply_msg.chat.id, reply_msg.id, 180 if reply_msg.chat.id < 0 else 600)
+                if apply_styles:
+                    asyncio.create_task(apply_pm_styled_reply_markup(client, reply_msg.chat.id, reply_msg.id, markup))
+                return reply_msg
+        except Exception as e:
+            logger.warning(f"[REPLY_MSG SUPER CARD EDIT ERROR] {e}")
+
+    # Ephemeral Group Mode: Only the sender sees the bot reply in groups
+    if await should_use_group_ephemeral(chat_id, real_user_id):
+        ephem_msg = await send_ephemeral_group_message(
+            client=client,
+            chat_id=chat_id,
+            receiver_user_id=real_user_id,
+            photo=posters_to_try if posters_to_try else None,
+            caption=caption_text,
+            text=caption_text,
+            reply_markup=markup,
+            reply_to_message_id=req_msg_id
+        )
+        if ephem_msg:
+            return ephem_msg
+
+    # Standard photo delivery
+    if posters_to_try:
+        sent_p = None
+        for p_cand in posters_to_try:
+            try:
+                if message and getattr(message, "reply_photo", None):
+                    try:
+                        sent_p = await message.reply_photo(
+                            photo=p_cand,
+                            caption=caption_text,
+                            reply_markup=markup,
+                            parse_mode=enums.ParseMode.HTML
+                        )
+                    except Exception:
+                        sent_p = None
+                if not sent_p:
+                    sent_p = await client.send_photo(
+                        chat_id=chat_id,
+                        photo=p_cand,
+                        caption=caption_text,
+                        reply_markup=markup,
+                        parse_mode=enums.ParseMode.HTML,
+                        reply_to_message_id=req_msg_id
+                    )
+                if sent_p:
+                    break
+            except Exception as pe:
+                logger.warning(f"[SUPER CARD PHOTO ERROR for {p_cand}] {pe}")
+        if sent_p:
+            schedule_filter_message_delete(client, sent_p.chat.id, sent_p.id, 180 if sent_p.chat.id < 0 else 600)
+            if apply_styles:
+                asyncio.create_task(apply_pm_styled_reply_markup(client, sent_p.chat.id, sent_p.id, markup))
+            return sent_p
+
+    # Text fallback
+    sent_t = await (message.reply_text(
+        text=caption_text,
+        reply_markup=markup,
+        parse_mode=enums.ParseMode.HTML
+    ) if message else client.send_message(
+        chat_id=chat_id,
+        text=caption_text,
+        reply_markup=markup,
+        parse_mode=enums.ParseMode.HTML,
+        reply_to_message_id=req_msg_id
+    ))
+    if sent_t:
+        schedule_filter_message_delete(client, sent_t.chat.id, sent_t.id, 180 if sent_t.chat.id < 0 else 600)
+        if apply_styles:
+            asyncio.create_task(apply_pm_styled_reply_markup(client, sent_t.chat.id, sent_t.id, markup))
+    return sent_t
 
 
 async def render_super_movie_direct(client: Client, message: Message, movie: dict, reply_msg: Message = None, user_id: int = None, target_chat_id: int = None, fallback_photo_id: str = None) -> bool:
@@ -8852,89 +9034,14 @@ async def render_super_movie_direct(client: Client, message: Message, movie: dic
         logger.info(f"[COMING SOON SEARCH] rendering super movie coming soon UI title={title} id={movie_id}")
         caption_text = format_movie_metadata_caption(movie, page_type="coming_soon")
         markup = build_coming_soon_keyboard("movie", movie_id, key)
-
-        if reply_msg:
-            try:
-                edited = False
-                if posters_to_try and getattr(reply_msg, "photo", None):
-                    for p_cand in posters_to_try:
-                        try:
-                            await reply_msg.edit_media(
-                                media=InputMediaPhoto(media=p_cand, caption=caption_text, parse_mode=enums.ParseMode.HTML),
-                                reply_markup=markup
-                            )
-                            edited = True
-                            schedule_filter_message_delete(client, reply_msg.chat.id, reply_msg.id, 180 if reply_msg.chat.id < 0 else 600)
-                            return True
-                        except Exception as me:
-                            logger.warning(f"[EDIT MEDIA FAILED for {p_cand}] {me}")
-                if not edited:
-                    if getattr(reply_msg, "photo", None) or getattr(reply_msg, "caption", None):
-                        try:
-                            await reply_msg.edit_caption(caption=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-                            edited = True
-                        except Exception as ce:
-                            logger.warning(f"[EDIT CAPTION FALLBACK FAILED] {ce}")
-                    else:
-                        try:
-                            await reply_msg.edit_text(text=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-                            edited = True
-                        except Exception as te:
-                            logger.warning(f"[EDIT TEXT FALLBACK FAILED] {te}")
-                if edited:
-                    schedule_filter_message_delete(client, reply_msg.chat.id, reply_msg.id, 180 if reply_msg.chat.id < 0 else 600)
-                    return True
-            except Exception as e:
-                logger.warning(f"[REPLY_MSG COMING SOON EDIT ERROR] {e}")
-
-        if posters_to_try:
-            sent_p = None
-            for p_cand in posters_to_try:
-                try:
-                    if message and getattr(message, "reply_photo", None):
-                        try:
-                            sent_p = await message.reply_photo(
-                                photo=p_cand,
-                                caption=caption_text,
-                                reply_markup=markup,
-                                parse_mode=enums.ParseMode.HTML
-                            )
-                        except Exception:
-                            sent_p = None
-                    if not sent_p:
-                        sent_p = await client.send_photo(
-                            chat_id=chat_id,
-                            photo=p_cand,
-                            caption=caption_text,
-                            reply_markup=markup,
-                            parse_mode=enums.ParseMode.HTML,
-                            reply_to_message_id=req_msg_id
-                        )
-                    if sent_p:
-                        break
-                except Exception as pe:
-                    logger.warning(f"[SUPER MOVIE PHOTO ERROR for {p_cand}] {pe}")
-            if sent_p:
-                BUTTON_OWNERS[f"{sent_p.chat.id}-{sent_p.id}"] = real_user_id
-                BUTTON_OWNERS[key] = real_user_id
-                schedule_filter_message_delete(client, sent_p.chat.id, sent_p.id, 180 if sent_p.chat.id < 0 else 600)
-                return True
-
-        sent_t = await (message.reply_text(
-            text=caption_text,
-            reply_markup=markup,
-            parse_mode=enums.ParseMode.HTML
-        ) if message else client.send_message(
-            chat_id=chat_id,
-            text=caption_text,
-            reply_markup=markup,
-            parse_mode=enums.ParseMode.HTML,
-            reply_to_message_id=req_msg_id
-        ))
-        if sent_t:
-            BUTTON_OWNERS[f"{sent_t.chat.id}-{sent_t.id}"] = real_user_id
+        sent_cs = await _deliver_super_card_message(
+            client=client, message=message, reply_msg=reply_msg,
+            chat_id=chat_id, req_msg_id=req_msg_id, real_user_id=real_user_id,
+            posters_to_try=posters_to_try, caption_text=caption_text, markup=markup, apply_styles=False
+        )
+        if sent_cs:
+            BUTTON_OWNERS[f"{sent_cs.chat.id}-{sent_cs.id}"] = real_user_id
             BUTTON_OWNERS[key] = real_user_id
-            schedule_filter_message_delete(client, sent_t.chat.id, sent_t.id, 180 if sent_t.chat.id < 0 else 600)
         return True
 
     from plugins.pm_filter import get_movie_subtitle_files
@@ -8978,94 +9085,15 @@ async def render_super_movie_direct(client: Client, message: Message, movie: dic
     caption_text = format_movie_metadata_caption(movie, grouped_data=grouped, page_type="lang")
     markup = build_movie_language_keyboard(key, grouped, has_subtitles=has_subtitles)
 
-    if reply_msg:
-        try:
-            edited = False
-            if posters_to_try and getattr(reply_msg, "photo", None):
-                for p_cand in posters_to_try:
-                    try:
-                        await reply_msg.edit_media(
-                            media=InputMediaPhoto(media=p_cand, caption=caption_text, parse_mode=enums.ParseMode.HTML),
-                            reply_markup=markup
-                        )
-                        edited = True
-                        schedule_filter_message_delete(client, reply_msg.chat.id, reply_msg.id, 180 if reply_msg.chat.id < 0 else 600)
-                        asyncio.create_task(apply_pm_styled_reply_markup(client, reply_msg.chat.id, reply_msg.id, markup))
-                        return True
-                    except Exception as me:
-                        logger.warning(f"[EDIT MEDIA FAILED for {p_cand}] {me}")
-            if not edited:
-                if getattr(reply_msg, "photo", None) or getattr(reply_msg, "caption", None):
-                    try:
-                        await reply_msg.edit_caption(caption=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-                        edited = True
-                    except Exception as ce:
-                        logger.warning(f"[EDIT CAPTION FALLBACK FAILED] {ce}")
-                else:
-                    try:
-                        await reply_msg.edit_text(text=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-                        edited = True
-                    except Exception as te:
-                        logger.warning(f"[EDIT TEXT FALLBACK FAILED] {te}")
-            if edited:
-                schedule_filter_message_delete(client, reply_msg.chat.id, reply_msg.id, 180 if reply_msg.chat.id < 0 else 600)
-                asyncio.create_task(apply_pm_styled_reply_markup(client, reply_msg.chat.id, reply_msg.id, markup))
-                return True
-        except Exception as e:
-            logger.warning(f"[REPLY_MSG MOVIE EDIT ERROR] {e}")
-
-    if posters_to_try:
-        sent_p = None
-        for p_cand in posters_to_try:
-            try:
-                if message and getattr(message, "reply_photo", None):
-                    try:
-                        sent_p = await message.reply_photo(
-                            photo=p_cand,
-                            caption=caption_text,
-                            reply_markup=markup,
-                            parse_mode=enums.ParseMode.HTML
-                        )
-                    except Exception:
-                        sent_p = None
-                if not sent_p:
-                    sent_p = await client.send_photo(
-                        chat_id=chat_id,
-                        photo=p_cand,
-                        caption=caption_text,
-                        reply_markup=markup,
-                        parse_mode=enums.ParseMode.HTML,
-                        reply_to_message_id=req_msg_id
-                    )
-                if sent_p:
-                    break
-            except Exception as pe:
-                logger.warning(f"[SUPER MOVIE PHOTO ERROR for {p_cand}] {pe}")
-        if sent_p:
-            BUTTON_OWNERS[f"{sent_p.chat.id}-{sent_p.id}"] = real_user_id
-            BUTTON_OWNERS[key] = real_user_id
-            temp.MOVIE_STATE[f"{sent_p.chat.id}-{sent_p.id}"] = temp.MOVIE_STATE[key]
-            schedule_filter_message_delete(client, sent_p.chat.id, sent_p.id, 180 if sent_p.chat.id < 0 else 600)
-            asyncio.create_task(apply_pm_styled_reply_markup(client, sent_p.chat.id, sent_p.id, markup))
-            return True
-
-    sent_t = await (message.reply_text(
-        text=caption_text,
-        reply_markup=markup,
-        parse_mode=enums.ParseMode.HTML
-    ) if message else client.send_message(
-        chat_id=chat_id,
-        text=caption_text,
-        reply_markup=markup,
-        parse_mode=enums.ParseMode.HTML,
-        reply_to_message_id=req_msg_id
-    ))
-    if sent_t:
-        BUTTON_OWNERS[f"{sent_t.chat.id}-{sent_t.id}"] = real_user_id
+    sent_m = await _deliver_super_card_message(
+        client=client, message=message, reply_msg=reply_msg,
+        chat_id=chat_id, req_msg_id=req_msg_id, real_user_id=real_user_id,
+        posters_to_try=posters_to_try, caption_text=caption_text, markup=markup, apply_styles=True
+    )
+    if sent_m:
+        BUTTON_OWNERS[f"{sent_m.chat.id}-{sent_m.id}"] = real_user_id
         BUTTON_OWNERS[key] = real_user_id
-        temp.MOVIE_STATE[f"{sent_t.chat.id}-{sent_t.id}"] = temp.MOVIE_STATE[key]
-        schedule_filter_message_delete(client, sent_t.chat.id, sent_t.id, 180 if sent_t.chat.id < 0 else 600)
-        asyncio.create_task(apply_pm_styled_reply_markup(client, sent_t.chat.id, sent_t.id, markup))
+        temp.MOVIE_STATE[f"{sent_m.chat.id}-{sent_m.id}"] = temp.MOVIE_STATE[key]
     return True
 
 
@@ -9185,91 +9213,15 @@ async def render_series_direct(client: Client, message: Message, series_doc: dic
         logger.info(f"[COMING SOON SEARCH] rendering series coming soon UI name={name} id={series_id}")
         caption_text = format_series_metadata_caption(series_doc, page_type="coming_soon")
         markup = build_coming_soon_keyboard("series", series_id, key)
-
-        if reply_msg:
-            try:
-                edited = False
-                if posters_to_try and getattr(reply_msg, "photo", None):
-                    for p_cand in posters_to_try:
-                        try:
-                            await reply_msg.edit_media(
-                                media=InputMediaPhoto(media=p_cand, caption=caption_text, parse_mode=enums.ParseMode.HTML),
-                                reply_markup=markup
-                            )
-                            edited = True
-                            schedule_filter_message_delete(client, reply_msg.chat.id, reply_msg.id, 180 if reply_msg.chat.id < 0 else 600)
-                            return True
-                        except Exception as me:
-                            logger.warning(f"[EDIT MEDIA FAILED for {p_cand}] {me}")
-                if not edited:
-                    if getattr(reply_msg, "photo", None) or getattr(reply_msg, "caption", None):
-                        try:
-                            await reply_msg.edit_caption(caption=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-                            edited = True
-                        except Exception as ce:
-                            logger.warning(f"[EDIT CAPTION FALLBACK FAILED] {ce}")
-                    else:
-                        try:
-                            await reply_msg.edit_text(text=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-                            edited = True
-                        except Exception as te:
-                            logger.warning(f"[EDIT TEXT FALLBACK FAILED] {te}")
-                if edited:
-                    schedule_filter_message_delete(client, reply_msg.chat.id, reply_msg.id, 180 if reply_msg.chat.id < 0 else 600)
-                    return True
-            except Exception as e:
-                logger.warning(f"[REPLY_MSG SERIES COMING SOON EDIT ERROR] {e}")
-
-        if posters_to_try:
-            sent_p = None
-            for p_cand in posters_to_try:
-                try:
-                    if message and getattr(message, "reply_photo", None):
-                        try:
-                            sent_p = await message.reply_photo(
-                                photo=p_cand,
-                                caption=caption_text,
-                                reply_markup=markup,
-                                parse_mode=enums.ParseMode.HTML
-                            )
-                        except Exception:
-                            sent_p = None
-                    if not sent_p:
-                        sent_p = await client.send_photo(
-                            chat_id=chat_id,
-                            photo=p_cand,
-                            caption=caption_text,
-                            reply_markup=markup,
-                            parse_mode=enums.ParseMode.HTML,
-                            reply_to_message_id=req_msg_id
-                        )
-                    if sent_p:
-                        break
-                except Exception as pe:
-                    logger.warning(f"[SERIES PHOTO ERROR for {p_cand}] {pe}")
-            if sent_p:
-                BUTTON_OWNERS[f"{sent_p.chat.id}-{sent_p.id}"] = real_user_id
-                BUTTON_OWNERS[key] = real_user_id
-                logger.info(f"[SERIES OWNER REGISTER] key={sent_p.chat.id}-{sent_p.id} owner={real_user_id}")
-                schedule_filter_message_delete(client, sent_p.chat.id, sent_p.id, 180 if sent_p.chat.id < 0 else 600)
-                return True
-
-        sent_t = await (message.reply_text(
-            text=caption_text,
-            reply_markup=markup,
-            parse_mode=enums.ParseMode.HTML
-        ) if message else client.send_message(
-            chat_id=chat_id,
-            text=caption_text,
-            reply_markup=markup,
-            parse_mode=enums.ParseMode.HTML,
-            reply_to_message_id=req_msg_id
-        ))
-        if sent_t:
-            BUTTON_OWNERS[f"{sent_t.chat.id}-{sent_t.id}"] = real_user_id
+        sent_cs = await _deliver_super_card_message(
+            client=client, message=message, reply_msg=reply_msg,
+            chat_id=chat_id, req_msg_id=req_msg_id, real_user_id=real_user_id,
+            posters_to_try=posters_to_try, caption_text=caption_text, markup=markup, apply_styles=False
+        )
+        if sent_cs:
+            BUTTON_OWNERS[f"{sent_cs.chat.id}-{sent_cs.id}"] = real_user_id
             BUTTON_OWNERS[key] = real_user_id
-            logger.info(f"[SERIES OWNER REGISTER] key={sent_t.chat.id}-{sent_t.id} owner={real_user_id}")
-            schedule_filter_message_delete(client, sent_t.chat.id, sent_t.id, 180 if sent_t.chat.id < 0 else 600)
+            logger.info(f"[SERIES OWNER REGISTER] key={sent_cs.chat.id}-{sent_cs.id} owner={real_user_id}")
         return True
 
     buttons = []
@@ -9285,102 +9237,19 @@ async def render_series_direct(client: Client, message: Message, series_doc: dic
     caption_text = format_series_metadata_caption(series_doc, page_type="lang")
     markup = InlineKeyboardMarkup(buttons)
 
-    if reply_msg:
-        try:
-            edited = False
-            if posters_to_try and getattr(reply_msg, "photo", None):
-                for p_cand in posters_to_try:
-                    try:
-                        await reply_msg.edit_media(
-                            media=InputMediaPhoto(media=p_cand, caption=caption_text, parse_mode=enums.ParseMode.HTML),
-                            reply_markup=markup
-                        )
-                        edited = True
-                        schedule_filter_message_delete(client, reply_msg.chat.id, reply_msg.id, 180 if reply_msg.chat.id < 0 else 600)
-                        asyncio.create_task(apply_pm_styled_reply_markup(client, reply_msg.chat.id, reply_msg.id, markup))
-                        return True
-                    except Exception as me:
-                        logger.warning(f"[EDIT MEDIA FAILED for {p_cand}] {me}")
-            if not edited:
-                if getattr(reply_msg, "photo", None) or getattr(reply_msg, "caption", None):
-                    try:
-                        await reply_msg.edit_caption(caption=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-                        edited = True
-                    except Exception as ce:
-                        logger.warning(f"[EDIT CAPTION FALLBACK FAILED] {ce}")
-                else:
-                    try:
-                        await reply_msg.edit_text(text=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-                        edited = True
-                    except Exception as te:
-                        logger.warning(f"[EDIT TEXT FALLBACK FAILED] {te}")
-            if edited:
-                schedule_filter_message_delete(client, reply_msg.chat.id, reply_msg.id, 180 if reply_msg.chat.id < 0 else 600)
-                asyncio.create_task(apply_pm_styled_reply_markup(client, reply_msg.chat.id, reply_msg.id, markup))
-                return True
-        except Exception as e:
-            logger.warning(f"[REPLY_MSG SERIES EDIT ERROR] {e}")
-
-    if posters_to_try:
-        sent_p = None
-        for p_cand in posters_to_try:
-            try:
-                if message and getattr(message, "reply_photo", None):
-                    try:
-                        sent_p = await message.reply_photo(
-                            photo=p_cand,
-                            caption=caption_text,
-                            reply_markup=markup,
-                            parse_mode=enums.ParseMode.HTML
-                        )
-                    except Exception:
-                        sent_p = None
-                if not sent_p:
-                    sent_p = await client.send_photo(
-                        chat_id=chat_id,
-                        photo=p_cand,
-                        caption=caption_text,
-                        reply_markup=markup,
-                        parse_mode=enums.ParseMode.HTML,
-                        reply_to_message_id=req_msg_id
-                    )
-                if sent_p:
-                    break
-            except Exception as pe:
-                logger.warning(f"[SERIES PHOTO ERROR for {p_cand}] {pe}")
-        if sent_p:
-            BUTTON_OWNERS[f"{sent_p.chat.id}-{sent_p.id}"] = real_user_id
-            BUTTON_OWNERS[key] = real_user_id
-            if not hasattr(temp, "SERIES_STATE") or not isinstance(temp.SERIES_STATE, dict):
-                temp.SERIES_STATE = {}
-            if key in temp.SERIES_STATE:
-                temp.SERIES_STATE[f"{sent_p.chat.id}-{sent_p.id}"] = temp.SERIES_STATE[key]
-            logger.info(f"[SERIES OWNER REGISTER] key={sent_p.chat.id}-{sent_p.id} owner={real_user_id}")
-            schedule_filter_message_delete(client, sent_p.chat.id, sent_p.id, 180 if sent_p.chat.id < 0 else 600)
-            asyncio.create_task(apply_pm_styled_reply_markup(client, sent_p.chat.id, sent_p.id, markup))
-            return True
-
-    sent_t = await (message.reply_text(
-        text=caption_text,
-        reply_markup=markup,
-        parse_mode=enums.ParseMode.HTML
-    ) if message else client.send_message(
-        chat_id=chat_id,
-        text=caption_text,
-        reply_markup=markup,
-        parse_mode=enums.ParseMode.HTML,
-        reply_to_message_id=req_msg_id
-    ))
-    if sent_t:
-        BUTTON_OWNERS[f"{sent_t.chat.id}-{sent_t.id}"] = real_user_id
+    sent_s = await _deliver_super_card_message(
+        client=client, message=message, reply_msg=reply_msg,
+        chat_id=chat_id, req_msg_id=req_msg_id, real_user_id=real_user_id,
+        posters_to_try=posters_to_try, caption_text=caption_text, markup=markup, apply_styles=True
+    )
+    if sent_s:
+        BUTTON_OWNERS[f"{sent_s.chat.id}-{sent_s.id}"] = real_user_id
         BUTTON_OWNERS[key] = real_user_id
         if not hasattr(temp, "SERIES_STATE") or not isinstance(temp.SERIES_STATE, dict):
             temp.SERIES_STATE = {}
         if key in temp.SERIES_STATE:
-            temp.SERIES_STATE[f"{sent_t.chat.id}-{sent_t.id}"] = temp.SERIES_STATE[key]
-        logger.info(f"[SERIES OWNER REGISTER] key={sent_t.chat.id}-{sent_t.id} owner={real_user_id}")
-        schedule_filter_message_delete(client, sent_t.chat.id, sent_t.id, 180 if sent_t.chat.id < 0 else 600)
-        asyncio.create_task(apply_pm_styled_reply_markup(client, sent_t.chat.id, sent_t.id, markup))
+            temp.SERIES_STATE[f"{sent_s.chat.id}-{sent_s.id}"] = temp.SERIES_STATE[key]
+        logger.info(f"[SERIES OWNER REGISTER] key={sent_s.chat.id}-{sent_s.id} owner={real_user_id}")
     return True
 
 
@@ -9502,62 +9371,14 @@ async def process_unified_filter_search(client: Client, message: Message, query_
             thumb = DEFAULT_POSTER or "https://files.catbox.moe/zck4ym.jpg"
 
     req_msg_id = message.id if message else (reply_msg.reply_to_message.id if (reply_msg and reply_msg.reply_to_message) else (reply_msg.id if reply_msg else None))
-
-    if reply_msg:
-        try:
-            if getattr(reply_msg, "photo", None) or getattr(reply_msg, "caption", None):
-                await reply_msg.edit_caption(caption=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-            else:
-                await reply_msg.edit_text(text=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-            schedule_filter_message_delete(client, reply_msg.chat.id, reply_msg.id, 180 if reply_msg.chat.id < 0 else 600)
-            BUTTON_OWNERS[f"{reply_msg.chat.id}-{reply_msg.id}"] = real_user_id
-            return True
-        except Exception as e:
-            logger.warning(f"[UNIFIED SUGGESTION EDIT ERROR] {e}")
-
-    if thumb:
-        try:
-            sent_sug = None
-            if message and getattr(message, "reply_photo", None):
-                try:
-                    sent_sug = await message.reply_photo(
-                        photo=thumb,
-                        caption=caption_text,
-                        reply_markup=markup,
-                        parse_mode=enums.ParseMode.HTML
-                    )
-                except Exception:
-                    sent_sug = None
-            if not sent_sug:
-                sent_sug = await client.send_photo(
-                    chat_id=message.chat.id if message else chat_id,
-                    photo=thumb,
-                    caption=caption_text,
-                    reply_markup=markup,
-                    parse_mode=enums.ParseMode.HTML,
-                    reply_to_message_id=req_msg_id
-                )
-            if sent_sug:
-                schedule_filter_message_delete(client, sent_sug.chat.id, sent_sug.id, 180 if sent_sug.chat.id < 0 else 600)
-                BUTTON_OWNERS[f"{sent_sug.chat.id}-{sent_sug.id}"] = real_user_id
-                return True
-        except Exception as pe:
-            logger.warning(f"[UNIFIED SEARCH THUMB ERROR] {pe}")
-
-    sent_sug_t = await (message.reply_text(
-        text=caption_text,
-        reply_markup=markup,
-        parse_mode=enums.ParseMode.HTML
-    ) if message else client.send_message(
-        chat_id=message.chat.id if message else chat_id,
-        text=caption_text,
-        reply_markup=markup,
-        parse_mode=enums.ParseMode.HTML,
-        reply_to_message_id=req_msg_id
-    ))
-    if sent_sug_t:
-        schedule_filter_message_delete(client, sent_sug_t.chat.id, sent_sug_t.id, 180 if sent_sug_t.chat.id < 0 else 600)
-        BUTTON_OWNERS[f"{sent_sug_t.chat.id}-{sent_sug_t.id}"] = real_user_id
+    sent_sug = await _deliver_super_card_message(
+        client=client, message=message, reply_msg=reply_msg,
+        chat_id=chat_id, req_msg_id=req_msg_id, real_user_id=real_user_id,
+        posters_to_try=[thumb] if thumb else [], caption_text=caption_text, markup=markup, apply_styles=False
+    )
+    if sent_sug:
+        BUTTON_OWNERS[f"{sent_sug.chat.id}-{sent_sug.id}"] = real_user_id
+        BUTTON_OWNERS[key] = real_user_id
     return True
 
 
@@ -9567,7 +9388,9 @@ async def cb_sug_movie(client: Client, query: CallbackQuery):
     if len(parts) < 2:
         return
     movie_id = parts[1]
-    key = parts[2] if len(parts) > 2 else f"{query.message.chat.id}-{query.message.id}"
+    from utils import extract_query_chat_msg
+    chat_id, msg_id = extract_query_chat_msg(query, parts[2] if len(parts) > 2 else None)
+    key = parts[2] if len(parts) > 2 else f"{chat_id}-{msg_id}"
     from plugins.pm_filter import is_button_owner
     is_owner, err_msg = is_button_owner(query, key)
     if not is_owner:
@@ -9582,7 +9405,6 @@ async def cb_sug_movie(client: Client, query: CallbackQuery):
     if not movie:
         return await query.answer("❌ Movie not found.", show_alert=True)
 
-    chat_id = query.message.chat.id
     target_user_id = query.from_user.id
     fallback_p = query.message.photo.file_id if query.message and getattr(query.message, "photo", None) else None
     await render_super_movie_direct(client, None, movie, reply_msg=query.message, user_id=target_user_id, target_chat_id=chat_id, fallback_photo_id=fallback_p)
@@ -9594,7 +9416,9 @@ async def cb_sug_series(client: Client, query: CallbackQuery):
     if len(parts) < 2:
         return
     series_id = parts[1]
-    key = parts[2] if len(parts) > 2 else f"{query.message.chat.id}-{query.message.id}"
+    from utils import extract_query_chat_msg
+    chat_id, msg_id = extract_query_chat_msg(query, parts[2] if len(parts) > 2 else None)
+    key = parts[2] if len(parts) > 2 else f"{chat_id}-{msg_id}"
     from plugins.pm_filter import is_button_owner
     is_owner, err_msg = is_button_owner(query, key)
     if not is_owner:
@@ -9611,7 +9435,6 @@ async def cb_sug_series(client: Client, query: CallbackQuery):
     if not series_doc:
         return await query.answer("❌ Series not found.", show_alert=True)
 
-    chat_id = query.message.chat.id
     target_user_id = query.from_user.id
     fallback_p = query.message.photo.file_id if query.message and getattr(query.message, "photo", None) else None
     await render_series_direct(client, None, series_doc, reply_msg=query.message, user_id=target_user_id, target_chat_id=chat_id, fallback_photo_id=fallback_p)
@@ -9677,6 +9500,30 @@ async def process_movie_deeplink(client: Client, message: Message, movie_key: st
 
 # ─── SERIES FILTER NAVIGATION CALLBACKS (Language -> Season (if multiple) -> Quality -> Delivery) ───
 
+async def _edit_series_callback_card(client: Client, query: CallbackQuery, chat_id: int, msg_id: int, cap: str, markup: InlineKeyboardMarkup):
+    """Edit a Super Series navigation card cleanly whether it is ephemeral or standard."""
+    from utils import is_ephemeral_message, edit_ephemeral_group_message, schedule_filter_message_delete
+    if is_ephemeral_message(chat_id, msg_id):
+        await edit_ephemeral_group_message(
+            client=client,
+            chat_id=chat_id,
+            message_id=msg_id,
+            receiver_user_id=query.from_user.id,
+            caption=cap,
+            reply_markup=markup
+        )
+        return
+    try:
+        if query.message.photo or query.message.caption:
+            await query.message.edit_caption(caption=cap, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+        else:
+            await query.message.edit_text(text=cap, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+        asyncio.create_task(apply_pm_styled_reply_markup(client, chat_id, msg_id, markup))
+    except MessageNotModified:
+        pass
+    schedule_filter_message_delete(client, chat_id, msg_id, 600)
+
+
 @Client.on_callback_query(filters.regex(r"^ser_lang#"), group=-20)
 async def ser_lang_callback(client: Client, query: CallbackQuery):
     """Step 1: Language selected -> If multiple seasons, show Seasons; if single season, show Qualities."""
@@ -9686,7 +9533,9 @@ async def ser_lang_callback(client: Client, query: CallbackQuery):
         return await query.answer("⚠️ Invalid Series button.", show_alert=True)
     series_id = parts[1]
     lang = parts[2]
-    key = parts[3] if len(parts) > 3 else f"{query.message.chat.id}-{query.message.id}"
+    from utils import extract_query_chat_msg
+    q_cid, q_mid = extract_query_chat_msg(query, parts[3] if len(parts) > 3 else None)
+    key = parts[3] if len(parts) > 3 else f"{q_cid}-{q_mid}"
     
     logger.info(f"[SERIES CALLBACK PARSED] action=language series_id={series_id} language={lang} season=None quality=None key={key}")
 
@@ -9735,16 +9584,7 @@ async def ser_lang_callback(client: Client, query: CallbackQuery):
 
     logger.info(f"[SERIES CALLBACK RENDER] action=language buttons={len(buttons)}")
     markup = InlineKeyboardMarkup(buttons)
-    try:
-        if query.message.photo or query.message.caption:
-            await query.message.edit_caption(caption=cap, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-        else:
-            await query.message.edit_text(text=cap, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-        asyncio.create_task(apply_pm_styled_reply_markup(client, query.message.chat.id, query.message.id, markup))
-    except MessageNotModified:
-        pass
-    from utils import schedule_filter_message_delete
-    schedule_filter_message_delete(client, query.message.chat.id, query.message.id, 600)
+    await _edit_series_callback_card(client, query, q_cid, q_mid, cap, markup)
     await query.answer()
 
 
@@ -9758,7 +9598,9 @@ async def ser_season_callback(client: Client, query: CallbackQuery):
     series_id = parts[1]
     lang = parts[2]
     season_str = parts[3]
-    key = parts[4] if len(parts) > 4 else f"{query.message.chat.id}-{query.message.id}"
+    from utils import extract_query_chat_msg
+    q_cid, q_mid = extract_query_chat_msg(query, parts[4] if len(parts) > 4 else None)
+    key = parts[4] if len(parts) > 4 else f"{q_cid}-{q_mid}"
     season = int(season_str) if season_str.isdigit() else 1
 
     logger.info(f"[SERIES CALLBACK PARSED] action=season series_id={series_id} language={lang} season={season} quality=None key={key}")
@@ -9803,16 +9645,7 @@ async def ser_season_callback(client: Client, query: CallbackQuery):
     cap = format_series_metadata_caption(series, selected_lang=lang, selected_season=season, page_type="qual")
     logger.info(f"[SERIES CALLBACK RENDER] action=season buttons={len(buttons)}")
     markup = InlineKeyboardMarkup(buttons)
-    try:
-        if query.message.photo or query.message.caption:
-            await query.message.edit_caption(caption=cap, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-        else:
-            await query.message.edit_text(text=cap, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-        asyncio.create_task(apply_pm_styled_reply_markup(client, query.message.chat.id, query.message.id, markup))
-    except MessageNotModified:
-        pass
-    from utils import schedule_filter_message_delete
-    schedule_filter_message_delete(client, query.message.chat.id, query.message.id, 600)
+    await _edit_series_callback_card(client, query, q_cid, q_mid, cap, markup)
     await query.answer()
 
 
@@ -9827,7 +9660,9 @@ async def ser_qual_callback(client: Client, query: CallbackQuery):
     lang = parts[2]
     season_str = parts[3]
     qual = parts[4]
-    key = parts[5] if len(parts) > 5 else f"{query.message.chat.id}-{query.message.id}"
+    from utils import extract_query_chat_msg
+    q_cid, q_mid = extract_query_chat_msg(query, parts[5] if len(parts) > 5 else None)
+    key = parts[5] if len(parts) > 5 else f"{q_cid}-{q_mid}"
     season = int(season_str) if season_str.isdigit() else 1
 
     logger.info(f"[SERIES CALLBACK PARSED] action=quality series_id={series_id} language={lang} season={season} quality={qual} key={key}")
@@ -9910,7 +9745,7 @@ async def ser_qual_callback(client: Client, query: CallbackQuery):
             if not s_orig_lang and series.get("languages"):
                 s_orig_lang = series.get("languages")[0]
             scan_res = await scan_sdatabase_for_series(
-                chat_id=query.message.chat.id,
+                chat_id=q_cid,
                 title=title,
                 season=season,
                 series_id=real_sid,
@@ -9935,7 +9770,7 @@ async def ser_qual_callback(client: Client, query: CallbackQuery):
                             "season": df_season,
                             "episode": df_ep,
                             "quality": df_qual,
-                            "chat_id": df.get("chat_id") or query.message.chat.id,
+                            "chat_id": df.get("chat_id") or q_cid,
                             "file_id": df.get("file_id"),
                             "file_name": df.get("file_name"),
                             "file_size": df.get("file_size", 0)
@@ -9983,7 +9818,7 @@ async def ser_qual_callback(client: Client, query: CallbackQuery):
             from database.series_db import add_series_file
             from utils import is_video_file, is_subtitle_file
             clean_t = clean_series_title(title)
-            direct_cands = await get_movie_candidates(query.message.chat.id, clean_t, limit=200)
+            direct_cands = await get_movie_candidates(q_cid, clean_t, limit=200)
             for c_doc in direct_cands:
                 if not is_video_file(c_doc) or is_subtitle_file(c_doc):
                     continue
@@ -10000,7 +9835,7 @@ async def ser_qual_callback(client: Client, query: CallbackQuery):
                         "season": season,
                         "episode": ep_num,
                         "quality": q_found,
-                        "chat_id": c_doc.get("chat_id") or query.message.chat.id,
+                        "chat_id": c_doc.get("chat_id") or q_cid,
                         "file_id": c_doc.get("file_id"),
                         "file_name": fn,
                         "file_size": c_doc.get("file_size", 0)
@@ -10031,6 +9866,7 @@ async def ser_qual_callback(client: Client, query: CallbackQuery):
         "user": query.from_user.id,
         "user_id": query.from_user.id,
         "type": "series",
+        "series_id": real_sid,
         "series_title": title,
         "title": title,
         "language": lang,
@@ -10050,6 +9886,42 @@ async def ser_qual_callback(client: Client, query: CallbackQuery):
         await save_temp_request(req_key, req_data)
     except Exception:
         pass
+
+    # Group Ephemeral Delivery: deliver all episode files directly inside the group visible ONLY to the sender
+    from utils import should_use_group_ephemeral, send_ephemeral_fsub_prompt, deliver_super_files_ephemeral_in_group, is_delivery_in_progress, set_delivery_in_progress
+    if await should_use_group_ephemeral(q_cid, query.from_user.id, q_mid):
+        req_data["group_chat_id"] = q_cid
+        fsub_ok = await send_ephemeral_fsub_prompt(client, q_cid, query.from_user.id, req_key, callback_query_id=query.id)
+        if not fsub_ok:
+            try:
+                await query.answer("📢 Please join the channel first!", show_alert=True)
+            except Exception:
+                pass
+            return
+        if is_delivery_in_progress(query.from_user.id):
+            return await query.answer("⏳ Please wait! Previous files are still sending...", show_alert=True)
+        set_delivery_in_progress(query.from_user.id, True)
+        try:
+            await query.answer("📥 Sending episodes privately here...")
+        except Exception:
+            pass
+        try:
+            await deliver_super_files_ephemeral_in_group(
+                client=client,
+                chat_id=q_cid,
+                user_id=query.from_user.id,
+                files=files,
+                filter_type="series",
+                title=title,
+                language=lang,
+                quality=qual,
+                season=season,
+                sdoc=series,
+                callback_query_id=query.id
+            )
+        finally:
+            set_delivery_in_progress(query.from_user.id, False)
+        return
 
     # Always link announcement download buttons to Child/Delivery Bot (never GDBOT)
     try:
@@ -10107,7 +9979,10 @@ async def ser_back_callback(client: Client, query: CallbackQuery):
     if len(parts) < 2:
         return await query.answer("⚠️ Invalid Series button.", show_alert=True)
     series_id = parts[1]
-    key = parts[3] if len(parts) > 3 else (parts[2] if (len(parts) > 2 and "-" in parts[2]) else f"{query.message.chat.id}-{query.message.id}")
+    from utils import extract_query_chat_msg
+    raw_k = parts[3] if len(parts) > 3 else (parts[2] if (len(parts) > 2 and "-" in parts[2]) else None)
+    q_cid, q_mid = extract_query_chat_msg(query, raw_k)
+    key = raw_k or f"{q_cid}-{q_mid}"
 
     logger.info(f"[SERIES CALLBACK PARSED] action=back series_id={series_id} language=None season=None quality=None key={key}")
 
@@ -10125,7 +10000,7 @@ async def ser_back_callback(client: Client, query: CallbackQuery):
         return await query.answer("⚠️ Series not found in database.", show_alert=True)
 
     logger.info(f"[SERIES CALLBACK RENDER] action=back")
-    await render_series_direct(client, query.message, series, reply_msg=query.message, user_id=query.from_user.id)
+    await render_series_direct(client, query.message, series, reply_msg=query.message, user_id=query.from_user.id, target_chat_id=q_cid)
     await query.answer()
 
 

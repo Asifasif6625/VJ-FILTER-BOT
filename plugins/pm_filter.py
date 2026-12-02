@@ -816,6 +816,32 @@ def build_movie_file_keyboard(key, lang, qual, files, page=0, pre="file"):
     return InlineKeyboardMarkup(buttons)
 
 
+async def _edit_movie_callback_card(client: Client, query: CallbackQuery, key: str, cap: str, markup: InlineKeyboardMarkup):
+    """Edit a Super Movie navigation card cleanly whether it is ephemeral or standard."""
+    from utils import extract_query_chat_msg, is_ephemeral_message, edit_ephemeral_group_message, schedule_filter_message_delete
+    chat_id, msg_id = extract_query_chat_msg(query, key)
+    if is_ephemeral_message(chat_id, msg_id):
+        await edit_ephemeral_group_message(
+            client=client,
+            chat_id=chat_id,
+            message_id=msg_id,
+            receiver_user_id=query.from_user.id,
+            caption=cap,
+            reply_markup=markup
+        )
+        return
+    try:
+        if query.message.photo or query.message.caption:
+            await query.message.edit_caption(caption=cap, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+        else:
+            await query.message.edit_text(text=cap, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+        from plugins.series import apply_pm_styled_reply_markup
+        asyncio.create_task(apply_pm_styled_reply_markup(client, chat_id, msg_id, markup))
+    except MessageNotModified:
+        pass
+    schedule_filter_message_delete(client, chat_id, msg_id, 600)
+
+
 @Client.on_callback_query(filters.regex(r"^(mvlang#|movie_lang#)"))
 async def movie_lang_callback(client: Client, query: CallbackQuery):
     parts = query.data.split("#")
@@ -838,17 +864,7 @@ async def movie_lang_callback(client: Client, query: CallbackQuery):
 
     cap = format_movie_metadata_caption(state, grouped_data=state.get("grouped", {}), selected_lang=lang, page_type="qual")
     markup = build_movie_quality_keyboard(key, lang, qualities_dict)
-    try:
-        if query.message.photo or query.message.caption:
-            await query.message.edit_caption(caption=cap, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-        else:
-            await query.message.edit_text(text=cap, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-        from plugins.series import apply_pm_styled_reply_markup
-        asyncio.create_task(apply_pm_styled_reply_markup(client, query.message.chat.id, query.message.id, markup))
-    except MessageNotModified:
-        pass
-    from utils import schedule_filter_message_delete
-    schedule_filter_message_delete(client, query.message.chat.id, query.message.id, 600)
+    await _edit_movie_callback_card(client, query, key, cap, markup)
     await query.answer()
 
 @Client.on_callback_query(filters.regex(r"^(mvqual#|movie_quality#)"))
@@ -921,9 +937,44 @@ async def movie_qual_callback(client: Client, query: CallbackQuery):
         bot_username = "Bot"
 
     start_url = f"https://t.me/{bot_username}?start=all_{req_key}"
-    
+
+    # Group Ephemeral Delivery: deliver movie files right inside the group visible ONLY to the sender
+    from utils import extract_query_chat_msg, should_use_group_ephemeral, send_ephemeral_fsub_prompt, deliver_super_files_ephemeral_in_group, is_delivery_in_progress, set_delivery_in_progress
+    q_cid, q_mid = extract_query_chat_msg(query, key)
+    if await should_use_group_ephemeral(q_cid, query.from_user.id, q_mid):
+        req_data["group_chat_id"] = q_cid
+        fsub_ok = await send_ephemeral_fsub_prompt(client, q_cid, query.from_user.id, req_key, callback_query_id=query.id)
+        if not fsub_ok:
+            try:
+                await query.answer("📢 Please join the channel first!", show_alert=True)
+            except Exception:
+                pass
+            return
+        if is_delivery_in_progress(query.from_user.id):
+            return await query.answer("⏳ Please wait! Previous files are still sending...", show_alert=True)
+        set_delivery_in_progress(query.from_user.id, True)
+        try:
+            await query.answer("📥 Sending files privately here...")
+        except Exception:
+            pass
+        try:
+            await deliver_super_files_ephemeral_in_group(
+                client=client,
+                chat_id=q_cid,
+                user_id=query.from_user.id,
+                files=files,
+                filter_type="movie",
+                title=title,
+                language=lang,
+                quality=qual,
+                callback_query_id=query.id
+            )
+        finally:
+            set_delivery_in_progress(query.from_user.id, False)
+        return
+
     # If in private chat, deliver files directly without converting to link button or sending bot /start message
-    if query.message.chat.type == enums.ChatType.PRIVATE:
+    if query.message and query.message.chat and query.message.chat.type == enums.ChatType.PRIVATE:
         from utils import is_delivery_in_progress, set_delivery_in_progress
         if is_delivery_in_progress(query.from_user.id):
             return await query.answer("⏳ Please wait! Previous files are still sending...", show_alert=True)
@@ -1142,14 +1193,17 @@ async def movie_sub_callback(client: Client, query: CallbackQuery):
     start_url = f"https://t.me/{bot_username}?start=all_{req_key}"
     MALAYALAM_ALERT_TEXT = "📝 Movie Subtitles\n\nഇത് subtitle ഫയൽ ആണ് മൂവി ഫയൽ അല്ല, താഴെ കാണുന്ന ഓക്കേ ക്ലിക്ക് ചെയ്താൽ നിങ്ങൾക്ക് ഫയൽ കിട്ടും."
 
-    try:
-        return await query.answer(text=MALAYALAM_ALERT_TEXT, show_alert=True, url=start_url)
-    except Exception as e:
-        logger.warning(f"[MOVIE SUBTITLE ROUTING] query.answer with alert+url failed: {e}. Trying url only or fallback.")
+    from utils import extract_query_chat_msg, is_ephemeral_message
+    q_cid, q_mid = extract_query_chat_msg(query, key)
+    if not is_ephemeral_message(q_cid, q_mid):
         try:
-            return await query.answer(url=start_url)
-        except Exception:
-            pass
+            return await query.answer(text=MALAYALAM_ALERT_TEXT, show_alert=True, url=start_url)
+        except Exception as e:
+            logger.warning(f"[MOVIE SUBTITLE ROUTING] query.answer with alert+url failed: {e}. Trying url only or fallback.")
+            try:
+                return await query.answer(url=start_url)
+            except Exception:
+                pass
 
     confirm_text = (
         f"📝 <b>Movie Subtitles</b>\n\n"
@@ -1163,10 +1217,7 @@ async def movie_sub_callback(client: Client, query: CallbackQuery):
     ])
 
     try:
-        if query.message.photo or query.message.caption:
-            await query.message.edit_caption(caption=confirm_text, reply_markup=confirm_markup, parse_mode=enums.ParseMode.HTML)
-        else:
-            await query.message.edit_text(text=confirm_text, reply_markup=confirm_markup, parse_mode=enums.ParseMode.HTML)
+        await _edit_movie_callback_card(client, query, key, confirm_text, confirm_markup)
         await query.answer()
     except Exception as e:
         logger.warning(f"[MOVIE SUBTITLE CONFIRMATION] edit failed: {e}")
@@ -1238,7 +1289,41 @@ async def movie_sub_ok_callback(client: Client, query: CallbackQuery):
 
     start_url = f"https://t.me/{bot_username}?start=all_{req_key}"
 
-    if query.message.chat.type == enums.ChatType.PRIVATE:
+    from utils import extract_query_chat_msg, should_use_group_ephemeral, send_ephemeral_fsub_prompt, deliver_super_files_ephemeral_in_group, is_delivery_in_progress, set_delivery_in_progress
+    q_cid, q_mid = extract_query_chat_msg(query, key)
+    if await should_use_group_ephemeral(q_cid, query.from_user.id, q_mid):
+        req_data["group_chat_id"] = q_cid
+        fsub_ok = await send_ephemeral_fsub_prompt(client, q_cid, query.from_user.id, req_key, callback_query_id=query.id)
+        if not fsub_ok:
+            try:
+                await query.answer("📢 Please join the channel first!", show_alert=True)
+            except Exception:
+                pass
+            return
+        if is_delivery_in_progress(query.from_user.id):
+            return await query.answer("⏳ Please wait! Previous files are still sending...", show_alert=True)
+        set_delivery_in_progress(query.from_user.id, True)
+        try:
+            await query.answer("🚀 Sending subtitle files privately here...")
+        except Exception:
+            pass
+        try:
+            await deliver_super_files_ephemeral_in_group(
+                client=client,
+                chat_id=q_cid,
+                user_id=query.from_user.id,
+                files=subtitle_files,
+                filter_type="movie",
+                title=title,
+                language="Subtitle",
+                quality="SRT",
+                callback_query_id=query.id
+            )
+        finally:
+            set_delivery_in_progress(query.from_user.id, False)
+        return
+
+    if query.message and query.message.chat and query.message.chat.type == enums.ChatType.PRIVATE:
         from plugins.commands import send_movie_files_to_user
         await query.answer("🚀 Sending subtitle files...")
         await send_movie_files_to_user(
@@ -1290,12 +1375,17 @@ async def movie_page_callback(client: Client, query: CallbackQuery):
     logger.info(f"[MOVIE FILES]\nkey={key}\nlanguage={lang}\nquality={qual}\npage={page}\nfiles={len(files)}")
 
     markup = build_movie_file_keyboard(key, lang, qual, files, page=page, pre=pre)
+    from utils import extract_query_chat_msg, is_ephemeral_message, edit_ephemeral_group_message, schedule_filter_message_delete
+    q_cid, q_mid = extract_query_chat_msg(query, key)
+    if is_ephemeral_message(q_cid, q_mid):
+        cap = format_movie_metadata_caption(state, grouped_data=state.get("grouped", {}), selected_lang=lang, page_type="qual")
+        await edit_ephemeral_group_message(client, q_cid, q_mid, receiver_user_id=query.from_user.id, caption=cap, reply_markup=markup)
+        return await query.answer()
     try:
         await query.message.edit_reply_markup(reply_markup=markup)
     except MessageNotModified:
         pass
-    from utils import schedule_filter_message_delete
-    schedule_filter_message_delete(client, query.message.chat.id, query.message.id, 600)
+    schedule_filter_message_delete(client, q_cid, q_mid, 600)
     await query.answer()
 
 @Client.on_callback_query(filters.regex(r"^(mvback#|movie_back#)"))
@@ -1325,17 +1415,7 @@ async def movie_back_callback(client: Client, query: CallbackQuery):
     else:
         return await query.answer()
         
-    try:
-        if query.message.photo or query.message.caption:
-            await query.message.edit_caption(caption=cap, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-        else:
-            await query.message.edit_text(text=cap, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
-        from plugins.series import apply_pm_styled_reply_markup
-        asyncio.create_task(apply_pm_styled_reply_markup(client, query.message.chat.id, query.message.id, markup))
-    except MessageNotModified:
-        pass
-    from utils import schedule_filter_message_delete
-    schedule_filter_message_delete(client, query.message.chat.id, query.message.id, 600)
+    await _edit_movie_callback_card(client, query, key, cap, markup)
     await query.answer()
 
 @Client.on_callback_query(filters.regex(r"^(mvclose#|movie_close#)"))
@@ -1344,10 +1424,15 @@ async def movie_close_callback(client: Client, query: CallbackQuery):
     key = parts[1] if len(parts) > 1 else None
     if key and hasattr(temp, "MOVIE_STATE"):
         temp.MOVIE_STATE.pop(key, None)
-    try:
-        await query.message.delete()
-    except Exception:
-        pass
+    from utils import extract_query_chat_msg, is_ephemeral_message, delete_ephemeral_group_message
+    q_cid, q_mid = extract_query_chat_msg(query, key)
+    if is_ephemeral_message(q_cid, q_mid):
+        await delete_ephemeral_group_message(client, q_cid, q_mid, receiver_user_id=query.from_user.id)
+    else:
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
     await query.answer("Closed.")
 
 
@@ -2910,6 +2995,48 @@ async def cb_handler(client: Client, query: CallbackQuery):
                     from plugins.series import deliver_series_request
                     await deliver_series_request(client, req_key, query.from_user.id, query=query)
                     return
+
+            elif kk == "ephem":
+                req_key = file_id.split("#")[-1] if "#" in file_id else file_id
+                if AUTH_CHANNEL and not await is_subscribed(client, query):
+                    return await query.answer("⚠️ Please send a Join Request / Join Channel first.", show_alert=True)
+
+                from database.series_db import get_temp_request
+                req = getattr(temp, "SERIES_STATE", {}).get(req_key) or getattr(temp, "MOVIE_STATE", {}).get(req_key) or getattr(temp, "GETALL", {}).get(req_key) or await get_temp_request(req_key)
+                if not req:
+                    return await query.answer("⚠️ Request expired. Please search again.", show_alert=True)
+
+                owner_id = req.get("user") or req.get("user_id")
+                if owner_id and int(owner_id) != int(query.from_user.id):
+                    return await query.answer("⚠️ This request is not for you.", show_alert=True)
+
+                from utils import extract_query_chat_msg, delete_ephemeral_group_message, deliver_super_files_ephemeral_in_group, is_delivery_in_progress, set_delivery_in_progress
+                q_cid, q_mid = extract_query_chat_msg(query)
+                target_cid = req.get("group_chat_id") or q_cid
+                if q_cid and q_mid:
+                    await delete_ephemeral_group_message(client, q_cid, q_mid, receiver_user_id=query.from_user.id)
+
+                if is_delivery_in_progress(query.from_user.id):
+                    return await query.answer("⏳ Please wait! Previous files are still sending...", show_alert=True)
+                set_delivery_in_progress(query.from_user.id, True)
+                await query.answer("📥 Sending files privately here...")
+                try:
+                    is_series_req = (req.get("type") == "series" or req.get("request_type") == "series")
+                    await deliver_super_files_ephemeral_in_group(
+                        client=client,
+                        chat_id=target_cid,
+                        user_id=query.from_user.id,
+                        files=req.get("files", []),
+                        filter_type="series" if is_series_req else "movie",
+                        title=req.get("series_title") or req.get("movie_title") or req.get("title") or "",
+                        language=req.get("language") or "",
+                        quality=req.get("quality") or "",
+                        season=req.get("season"),
+                        callback_query_id=query.id
+                    )
+                finally:
+                    set_delivery_in_progress(query.from_user.id, False)
+                return
 
             elif kk == "main":
                 if AUTH_CHANNEL and not await is_subscribed(client, query):
@@ -7390,7 +7517,7 @@ def register_normal_filter_handlers(child_bot: Client) -> int:
     child_bot.add_handler(CallbackQueryHandler(cb_sug_series, filters.regex(r"^sug_ser#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(coming_soon_callback, filters.regex(r"^cs#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_ambiguous_choice, filters.regex(r"^amb_")), group=0)
-    child_bot.add_handler(CallbackQueryHandler(cb_handler, filters.regex(r"^(user_|start|about|close_data)")), group=0)
+    child_bot.add_handler(CallbackQueryHandler(cb_handler, filters.regex(r"^(user_|start|about|close_data|checksub)")), group=0)
 
     count = 0
     if hasattr(child_bot, "dispatcher") and hasattr(child_bot.dispatcher, "groups"):
