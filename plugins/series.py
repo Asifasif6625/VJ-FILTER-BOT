@@ -2675,6 +2675,27 @@ async def cmd_delthumbseries(client: Client, message: Message):
 # ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═  
 
 
+def _build_series_main_menu_markup(is_ephem: bool, is_reply_guard: bool) -> InlineKeyboardMarkup:
+    """Build the /series management menu markup with Ephemeral Mode and Reply Guard toggles."""
+    ephem_btn_text = "👁 Group Only Sender Can See: 🟢 ON" if is_ephem else "👁 Group Only Sender Can See: 🔴 OFF"
+    guard_btn_text = "🛡 Block User Replies: 🟢 ON" if is_reply_guard else "🛡 Block User Replies: 🔴 OFF"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📝 Manual Adding", callback_data="sw#start_manual"),
+            InlineKeyboardButton("📺 Auto S Add", callback_data="sw#start_auto")
+        ],
+        [
+            InlineKeyboardButton("🎬 Auto Movie Add", callback_data="sw#start_auto_movie")
+        ],
+        [
+            InlineKeyboardButton(ephem_btn_text, callback_data="sw#toggle_group_ephemeral")
+        ],
+        [
+            InlineKeyboardButton(guard_btn_text, callback_data="sw#toggle_group_reply_guard")
+        ]
+    ])
+
+
 @Client.on_message(filters.command(["series"]), group=-1)
 async def cmd_series_menu(client: Client, message: Message):
     uid = message.from_user.id if message.from_user else (message.sender_chat.id if message.sender_chat else 0)
@@ -2718,22 +2739,10 @@ async def cmd_series_menu(client: Client, message: Message):
     temp.AUTO_SERIES.pop(uid, None)
     temp.SERIES_WIZARD.pop(uid, None)
 
-    from database.series_db import is_group_ephemeral_mode
+    from database.series_db import is_group_ephemeral_mode, is_group_reply_guard
     is_ephem = await is_group_ephemeral_mode()
-    ephem_btn_text = "👁 Group Only Sender Can See: 🟢 ON" if is_ephem else "👁 Group Only Sender Can See: 🔴 OFF"
-
-    markup = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("📝 Manual Adding", callback_data="sw#start_manual"),
-            InlineKeyboardButton("📺 Auto S Add", callback_data="sw#start_auto")
-        ],
-        [
-            InlineKeyboardButton("🎬 Auto Movie Add", callback_data="sw#start_auto_movie")
-        ],
-        [
-            InlineKeyboardButton(ephem_btn_text, callback_data="sw#toggle_group_ephemeral")
-        ]
-    ])
+    is_reply_guard = await is_group_reply_guard()
+    markup = _build_series_main_menu_markup(is_ephem, is_reply_guard)
     await message.reply_text(
         "🎬 <b>Series & Movie Management</b>\n\nChoose an option below to proceed:",
         reply_markup=markup,
@@ -6911,28 +6920,35 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
     chat_id = query.message.chat.id if query.message and query.message.chat else uid
 
     if data == "sw#toggle_group_ephemeral":
-        from database.series_db import is_group_ephemeral_mode, set_group_ephemeral_mode
+        from database.series_db import is_group_ephemeral_mode, set_group_ephemeral_mode, is_group_reply_guard
         current = await is_group_ephemeral_mode()
         new_val = not current
         await set_group_ephemeral_mode(new_val)
+        is_reply_guard = await is_group_reply_guard()
         status_str = "ENABLED (ON) 🟢" if new_val else "DISABLED (OFF) 🔴"
         try:
             await query.answer(f"👁 Group Only-Sender-Visible Mode is now {status_str}!", show_alert=True)
         except Exception:
             pass
-        ephem_btn_text = "👁 Group Only Sender Can See: 🟢 ON" if new_val else "👁 Group Only Sender Can See: 🔴 OFF"
-        markup = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("📝 Manual Adding", callback_data="sw#start_manual"),
-                InlineKeyboardButton("📺 Auto S Add", callback_data="sw#start_auto")
-            ],
-            [
-                InlineKeyboardButton("🎬 Auto Movie Add", callback_data="sw#start_auto_movie")
-            ],
-            [
-                InlineKeyboardButton(ephem_btn_text, callback_data="sw#toggle_group_ephemeral")
-            ]
-        ])
+        markup = _build_series_main_menu_markup(new_val, is_reply_guard)
+        try:
+            await query.message.edit_reply_markup(reply_markup=markup)
+        except Exception:
+            pass
+        return
+
+    if data == "sw#toggle_group_reply_guard":
+        from database.series_db import is_group_ephemeral_mode, is_group_reply_guard, set_group_reply_guard
+        current = await is_group_reply_guard()
+        new_val = not current
+        await set_group_reply_guard(new_val)
+        is_ephem = await is_group_ephemeral_mode()
+        status_str = "ENABLED (ON) 🟢" if new_val else "DISABLED (OFF) 🔴"
+        try:
+            await query.answer(f"🛡 Block User Replies is now {status_str}!", show_alert=True)
+        except Exception:
+            pass
+        markup = _build_series_main_menu_markup(is_ephem, new_val)
         try:
             await query.message.edit_reply_markup(reply_markup=markup)
         except Exception:
@@ -8789,6 +8805,13 @@ async def coming_soon_callback(client: Client, query: CallbackQuery):
     return await query.answer("File only get after OTT release", show_alert=True)
 
 
+def _eff_msg_id(m) -> int:
+    """Return effective message ID, preferring Kurigram's ephemeral_message_id when id == 0."""
+    if not m:
+        return 0
+    return int(getattr(m, "ephemeral_message_id", None) or getattr(m, "id", None) or 0)
+
+
 async def _deliver_super_card_message(
     client: Client,
     message: Message | None,
@@ -8816,14 +8839,16 @@ async def _deliver_super_card_message(
 
     if reply_msg:
         r_cid = getattr(getattr(reply_msg, "chat", None), "id", None) or chat_id
-        r_mid = getattr(reply_msg, "id", None)
-        if r_cid and r_mid and is_ephemeral_message(r_cid, r_mid):
+        r_ep_mid = getattr(reply_msg, "ephemeral_message_id", None)
+        r_mid = _eff_msg_id(reply_msg)
+        if r_cid and r_mid and (r_ep_mid or is_ephemeral_message(r_cid, r_mid)):
+            recv_u = getattr(getattr(reply_msg, "receiver_user", None), "id", None) or real_user_id
             p_cand = posters_to_try[0] if posters_to_try else None
             edited_ok = await edit_ephemeral_group_message(
                 client=client,
                 chat_id=r_cid,
                 message_id=r_mid,
-                receiver_user_id=real_user_id,
+                receiver_user_id=recv_u,
                 caption=caption_text,
                 photo=p_cand,
                 reply_markup=markup
@@ -8944,7 +8969,7 @@ async def render_super_movie_direct(client: Client, message: Message, movie: dic
     file_ids = movie.get("file_ids", [])
 
     chat_id = target_chat_id or (message.chat.id if message and message.chat else (reply_msg.chat.id if reply_msg and reply_msg.chat else 0))
-    msg_id = message.id if message else (reply_msg.id if reply_msg else 0)
+    msg_id = _eff_msg_id(message) if message else _eff_msg_id(reply_msg)
     key = f"{chat_id}-{msg_id}"
 
     bot_id = getattr(temp, "ME", None)
@@ -8962,12 +8987,12 @@ async def render_super_movie_direct(client: Client, message: Message, movie: dic
             real_user_id = chat_id
 
     BUTTON_OWNERS[key] = real_user_id
-    if reply_msg and reply_msg.chat and reply_msg.id:
-        BUTTON_OWNERS[f"{reply_msg.chat.id}-{reply_msg.id}"] = real_user_id
-    if message and message.chat and message.id:
-        BUTTON_OWNERS[f"{message.chat.id}-{message.id}"] = real_user_id
+    if reply_msg and reply_msg.chat and _eff_msg_id(reply_msg):
+        BUTTON_OWNERS[f"{reply_msg.chat.id}-{_eff_msg_id(reply_msg)}"] = real_user_id
+    if message and message.chat and _eff_msg_id(message):
+        BUTTON_OWNERS[f"{message.chat.id}-{_eff_msg_id(message)}"] = real_user_id
 
-    req_msg_id = message.id if message else (reply_msg.reply_to_message.id if (reply_msg and reply_msg.reply_to_message) else (reply_msg.id if reply_msg else None))
+    req_msg_id = _eff_msg_id(message) if message else (_eff_msg_id(reply_msg.reply_to_message) if (reply_msg and reply_msg.reply_to_message) else (_eff_msg_id(reply_msg) if reply_msg else None))
 
     title = movie.get("title", "")
     import time
@@ -9040,7 +9065,8 @@ async def render_super_movie_direct(client: Client, message: Message, movie: dic
             posters_to_try=posters_to_try, caption_text=caption_text, markup=markup, apply_styles=False
         )
         if sent_cs:
-            BUTTON_OWNERS[f"{sent_cs.chat.id}-{sent_cs.id}"] = real_user_id
+            sent_cs_id = _eff_msg_id(sent_cs)
+            BUTTON_OWNERS[f"{sent_cs.chat.id}-{sent_cs_id}"] = real_user_id
             BUTTON_OWNERS[key] = real_user_id
         return True
 
@@ -9079,8 +9105,8 @@ async def render_super_movie_direct(client: Client, message: Message, movie: dic
         "languages": movie.get("languages", []),
         "qualities": movie.get("qualities", [])
     }
-    if reply_msg and reply_msg.chat and reply_msg.id:
-        temp.MOVIE_STATE[f"{reply_msg.chat.id}-{reply_msg.id}"] = temp.MOVIE_STATE[key]
+    if reply_msg and reply_msg.chat and _eff_msg_id(reply_msg):
+        temp.MOVIE_STATE[f"{reply_msg.chat.id}-{_eff_msg_id(reply_msg)}"] = temp.MOVIE_STATE[key]
 
     caption_text = format_movie_metadata_caption(movie, grouped_data=grouped, page_type="lang")
     markup = build_movie_language_keyboard(key, grouped, has_subtitles=has_subtitles)
@@ -9091,9 +9117,10 @@ async def render_super_movie_direct(client: Client, message: Message, movie: dic
         posters_to_try=posters_to_try, caption_text=caption_text, markup=markup, apply_styles=True
     )
     if sent_m:
-        BUTTON_OWNERS[f"{sent_m.chat.id}-{sent_m.id}"] = real_user_id
+        sent_m_id = _eff_msg_id(sent_m)
+        BUTTON_OWNERS[f"{sent_m.chat.id}-{sent_m_id}"] = real_user_id
         BUTTON_OWNERS[key] = real_user_id
-        temp.MOVIE_STATE[f"{sent_m.chat.id}-{sent_m.id}"] = temp.MOVIE_STATE[key]
+        temp.MOVIE_STATE[f"{sent_m.chat.id}-{sent_m_id}"] = temp.MOVIE_STATE[key]
     return True
 
 
@@ -9168,13 +9195,13 @@ async def render_series_direct(client: Client, message: Message, series_doc: dic
 
     if target_chat_id:
         chat_id = target_chat_id
-        msg_id = reply_msg.id if reply_msg else (message.id if message else 0)
+        msg_id = _eff_msg_id(reply_msg) if reply_msg else _eff_msg_id(message)
     elif reply_msg and reply_msg.chat:
         chat_id = reply_msg.chat.id
-        msg_id = reply_msg.id
+        msg_id = _eff_msg_id(reply_msg)
     elif message and message.chat:
         chat_id = message.chat.id
-        msg_id = message.id
+        msg_id = _eff_msg_id(message)
     else:
         chat_id = 0
         msg_id = 0
@@ -9194,13 +9221,13 @@ async def render_series_direct(client: Client, message: Message, series_doc: dic
             real_user_id = chat_id
 
     BUTTON_OWNERS[key] = real_user_id
-    if message and message.chat and message.id:
-        BUTTON_OWNERS[f"{message.chat.id}-{message.id}"] = real_user_id
-    if reply_msg and reply_msg.chat and reply_msg.id:
-        BUTTON_OWNERS[f"{reply_msg.chat.id}-{reply_msg.id}"] = real_user_id
+    if message and message.chat and _eff_msg_id(message):
+        BUTTON_OWNERS[f"{message.chat.id}-{_eff_msg_id(message)}"] = real_user_id
+    if reply_msg and reply_msg.chat and _eff_msg_id(reply_msg):
+        BUTTON_OWNERS[f"{reply_msg.chat.id}-{_eff_msg_id(reply_msg)}"] = real_user_id
     logger.info(f"[SERIES OWNER REGISTER] key={key} owner={real_user_id}")
 
-    req_msg_id = message.id if message else (reply_msg.reply_to_message.id if (reply_msg and reply_msg.reply_to_message) else (reply_msg.id if reply_msg else None))
+    req_msg_id = _eff_msg_id(message) if message else (_eff_msg_id(reply_msg.reply_to_message) if (reply_msg and reply_msg.reply_to_message) else (_eff_msg_id(reply_msg) if reply_msg else None))
 
     import time
     if real_user_id:
@@ -9219,9 +9246,10 @@ async def render_series_direct(client: Client, message: Message, series_doc: dic
             posters_to_try=posters_to_try, caption_text=caption_text, markup=markup, apply_styles=False
         )
         if sent_cs:
-            BUTTON_OWNERS[f"{sent_cs.chat.id}-{sent_cs.id}"] = real_user_id
+            sent_cs_id = _eff_msg_id(sent_cs)
+            BUTTON_OWNERS[f"{sent_cs.chat.id}-{sent_cs_id}"] = real_user_id
             BUTTON_OWNERS[key] = real_user_id
-            logger.info(f"[SERIES OWNER REGISTER] key={sent_cs.chat.id}-{sent_cs.id} owner={real_user_id}")
+            logger.info(f"[SERIES OWNER REGISTER] key={sent_cs.chat.id}-{sent_cs_id} owner={real_user_id}")
         return True
 
     buttons = []
@@ -9243,13 +9271,14 @@ async def render_series_direct(client: Client, message: Message, series_doc: dic
         posters_to_try=posters_to_try, caption_text=caption_text, markup=markup, apply_styles=True
     )
     if sent_s:
-        BUTTON_OWNERS[f"{sent_s.chat.id}-{sent_s.id}"] = real_user_id
+        sent_s_id = _eff_msg_id(sent_s)
+        BUTTON_OWNERS[f"{sent_s.chat.id}-{sent_s_id}"] = real_user_id
         BUTTON_OWNERS[key] = real_user_id
         if not hasattr(temp, "SERIES_STATE") or not isinstance(temp.SERIES_STATE, dict):
             temp.SERIES_STATE = {}
         if key in temp.SERIES_STATE:
-            temp.SERIES_STATE[f"{sent_s.chat.id}-{sent_s.id}"] = temp.SERIES_STATE[key]
-        logger.info(f"[SERIES OWNER REGISTER] key={sent_s.chat.id}-{sent_s.id} owner={real_user_id}")
+            temp.SERIES_STATE[f"{sent_s.chat.id}-{sent_s_id}"] = temp.SERIES_STATE[key]
+        logger.info(f"[SERIES OWNER REGISTER] key={sent_s.chat.id}-{sent_s_id} owner={real_user_id}")
     return True
 
 
@@ -9319,10 +9348,10 @@ async def process_unified_filter_search(client: Client, message: Message, query_
     from plugins.pm_filter import BUTTON_OWNERS
     if reply_msg and reply_msg.chat:
         chat_id = reply_msg.chat.id
-        msg_id = reply_msg.id
+        msg_id = _eff_msg_id(reply_msg)
     elif message and message.chat:
         chat_id = message.chat.id
-        msg_id = message.id
+        msg_id = _eff_msg_id(message)
     else:
         chat_id = 0
         msg_id = 0
@@ -9377,7 +9406,8 @@ async def process_unified_filter_search(client: Client, message: Message, query_
         posters_to_try=[thumb] if thumb else [], caption_text=caption_text, markup=markup, apply_styles=False
     )
     if sent_sug:
-        BUTTON_OWNERS[f"{sent_sug.chat.id}-{sent_sug.id}"] = real_user_id
+        sent_sug_id = _eff_msg_id(sent_sug)
+        BUTTON_OWNERS[f"{sent_sug.chat.id}-{sent_sug_id}"] = real_user_id
         BUTTON_OWNERS[key] = real_user_id
     return True
 
@@ -10088,6 +10118,103 @@ async def deliver_series_request(client, req_key, user_id, query=None, timing=No
         files=sorted_files,
         query=query
     )
+
+
+_GROUP_ADMIN_CACHE: dict[tuple[int, int], tuple[bool, float]] = {}
+
+
+async def _is_group_admin_or_owner(client: Client, chat_id: int, user_id: int) -> bool:
+    """Cached check (5 min TTL) for whether `user_id` is an admin/owner in `chat_id`."""
+    if _is_admin(user_id):
+        return True
+    now = time.time()
+    ck = (int(chat_id), int(user_id))
+    cached = _GROUP_ADMIN_CACHE.get(ck)
+    if cached and (now - cached[1]) < 300:
+        return cached[0]
+    is_adm = False
+    try:
+        member = await client.get_chat_member(int(chat_id), int(user_id))
+        status = getattr(member, "status", None)
+        is_adm = status in (enums.ChatMemberStatus.ADMINISTRATOR, enums.ChatMemberStatus.OWNER)
+    except Exception:
+        is_adm = False
+    if len(_GROUP_ADMIN_CACHE) > 5000:
+        _GROUP_ADMIN_CACHE.clear()
+    _GROUP_ADMIN_CACHE[ck] = (is_adm, now)
+    return is_adm
+
+
+@Client.on_message(filters.group & filters.incoming, group=-50)
+async def group_reply_guard_handler(client: Client, message: Message):
+    """
+    Option 4 (No Mute): Prevent non-admin members from replying to other members' messages
+    in groups (blocks scam/DM replies to movie requests without muting anyone).
+    """
+    if not message or not message.chat or message.chat.id >= 0:
+        return
+    if getattr(message, "sender_chat", None):
+        return
+    if not message.from_user or getattr(message.from_user, "is_bot", False):
+        return
+
+    rep_msg = getattr(message, "reply_to_message", None)
+    if not rep_msg:
+        return
+
+    # Allow normal Forum Topic posts (which reply to the topic creation service message)
+    if getattr(rep_msg, "forum_topic_created", None) or getattr(rep_msg, "service", False):
+        return
+    top_id = getattr(message, "reply_to_top_message_id", None) or getattr(message, "message_thread_id", None)
+    rep_id = getattr(message, "reply_to_message_id", None) or getattr(rep_msg, "id", None)
+    if top_id and rep_id and int(rep_id) == int(top_id):
+        return
+
+    rep_from = getattr(rep_msg, "from_user", None)
+    if not rep_from or getattr(rep_from, "is_bot", False):
+        return
+
+    sender_id = int(message.from_user.id)
+    if int(rep_from.id) == sender_id:
+        return
+
+    from database.series_db import is_group_reply_guard
+    if not await is_group_reply_guard():
+        return
+
+    if await _is_group_admin_or_owner(client, message.chat.id, sender_id):
+        return
+
+    # Delete ONLY the unauthorized reply (NO MUTE) and send a short ephemeral notice
+    try:
+        await message.delete()
+        logger.info(f"[REPLY GUARD] Deleted member reply chat={message.chat.id} sender={sender_id} target={rep_from.id}")
+    except Exception as de:
+        logger.debug(f"[REPLY GUARD DELETE SKIPPED] chat={message.chat.id} err={de}")
+        return
+
+    try:
+        from utils import send_ephemeral_group_message, schedule_ephemeral_message_delete
+        warn_msg = await send_ephemeral_group_message(
+            client=client,
+            chat_id=message.chat.id,
+            receiver_user_id=sender_id,
+            text=(
+                "🛡 <b>Reply Not Allowed</b>\n\n"
+                "⚠️ ഗ്രൂപ്പിൽ മറ്റുള്ളവരുടെ മെസ്സേജുകൾക്ക് Reply ഇടാൻ അനുവാദമില്ല.\n"
+                "<i>Replying to other members' messages is disabled in this group.</i>"
+            )
+        )
+        if warn_msg and getattr(warn_msg, "id", None):
+            schedule_ephemeral_message_delete(client, message.chat.id, warn_msg.id, sender_id, delay=10)
+    except Exception:
+        pass
+
+    try:
+        message.stop_propagation()
+    except Exception:
+        pass
+
 
 
 
