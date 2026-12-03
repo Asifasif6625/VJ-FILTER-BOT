@@ -10191,7 +10191,6 @@ async def group_reply_guard_handler(client: Client, message: Message):
         logger.info(f"[REPLY GUARD] Deleted member reply chat={message.chat.id} sender={sender_id} target={rep_from.id}")
     except Exception as de:
         logger.debug(f"[REPLY GUARD DELETE SKIPPED] chat={message.chat.id} err={de}")
-        return
 
     try:
         from utils import send_ephemeral_group_message, schedule_ephemeral_message_delete
@@ -10210,10 +10209,7 @@ async def group_reply_guard_handler(client: Client, message: Message):
     except Exception:
         pass
 
-    try:
-        message.stop_propagation()
-    except Exception:
-        pass
+    message.stop_propagation()
 
 
 

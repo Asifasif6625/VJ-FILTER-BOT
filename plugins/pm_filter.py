@@ -4653,8 +4653,50 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
         if not target_poster or str(target_poster).upper() == "N/A" or not str(target_poster).startswith("http") or "mp2y81.jpg" in str(target_poster):
             target_poster = fallback_poster
 
-        from utils import schedule_filter_message_delete
+        from utils import (
+            schedule_filter_message_delete,
+            should_use_group_ephemeral,
+            send_ephemeral_group_message,
+            edit_ephemeral_group_message,
+            is_ephemeral_message,
+            schedule_ephemeral_message_delete,
+        )
         reply_to_id = message.id if message else None
+
+        if await should_use_group_ephemeral(chat_id, real_user_id):
+            ephem_msg = None
+            if reply_msg:
+                r_cid = getattr(getattr(reply_msg, "chat", None), "id", None) or chat_id
+                r_mid = getattr(reply_msg, "ephemeral_message_id", None) or getattr(reply_msg, "id", None)
+                if r_cid and r_mid and (getattr(reply_msg, "ephemeral_message_id", None) or is_ephemeral_message(r_cid, r_mid)):
+                    ok_ed = await edit_ephemeral_group_message(
+                        client=client,
+                        chat_id=r_cid,
+                        message_id=r_mid,
+                        receiver_user_id=real_user_id,
+                        photo=target_poster,
+                        caption=details_caption,
+                        reply_markup=markup
+                    )
+                    if ok_ed:
+                        ephem_msg = reply_msg
+            if not ephem_msg:
+                ephem_msg = await send_ephemeral_group_message(
+                    client=client,
+                    chat_id=chat_id,
+                    receiver_user_id=real_user_id,
+                    photo=[target_poster, fallback_poster],
+                    caption=details_caption,
+                    text=details_caption,
+                    reply_markup=markup,
+                    reply_to_message_id=reply_to_id
+                )
+            if ephem_msg:
+                eff_id = getattr(ephem_msg, "ephemeral_message_id", None) or getattr(ephem_msg, "id", None)
+                if eff_id:
+                    schedule_ephemeral_message_delete(client, chat_id, eff_id, real_user_id, delay=180)
+                    BUTTON_OWNERS[f"{chat_id}-{eff_id}"] = real_user_id
+                return True
 
         sent_msg = None
         if reply_msg:
@@ -4765,9 +4807,51 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
     if not thumb:
         thumb = fallback_poster
 
-    from utils import schedule_filter_message_delete
+    from utils import (
+        schedule_filter_message_delete,
+        should_use_group_ephemeral,
+        send_ephemeral_group_message,
+        edit_ephemeral_group_message,
+        is_ephemeral_message,
+        schedule_ephemeral_message_delete,
+    )
 
     reply_to_id = message.id if message else None
+
+    if await should_use_group_ephemeral(chat_id, real_user_id):
+        ephem_msg = None
+        if reply_msg:
+            r_cid = getattr(getattr(reply_msg, "chat", None), "id", None) or chat_id
+            r_mid = getattr(reply_msg, "ephemeral_message_id", None) or getattr(reply_msg, "id", None)
+            if r_cid and r_mid and (getattr(reply_msg, "ephemeral_message_id", None) or is_ephemeral_message(r_cid, r_mid)):
+                ok_ed = await edit_ephemeral_group_message(
+                    client=client,
+                    chat_id=r_cid,
+                    message_id=r_mid,
+                    receiver_user_id=real_user_id,
+                    photo=thumb,
+                    caption=caption_text,
+                    reply_markup=markup
+                )
+                if ok_ed:
+                    ephem_msg = reply_msg
+        if not ephem_msg:
+            ephem_msg = await send_ephemeral_group_message(
+                client=client,
+                chat_id=chat_id,
+                receiver_user_id=real_user_id,
+                photo=[thumb, fallback_poster],
+                caption=caption_text,
+                text=caption_text,
+                reply_markup=markup,
+                reply_to_message_id=reply_to_id
+            )
+        if ephem_msg:
+            eff_id = getattr(ephem_msg, "ephemeral_message_id", None) or getattr(ephem_msg, "id", None)
+            if eff_id:
+                schedule_ephemeral_message_delete(client, chat_id, eff_id, real_user_id, delay=180)
+                BUTTON_OWNERS[f"{chat_id}-{eff_id}"] = real_user_id
+            return True
 
     sent_msg = None
     if reply_msg:
@@ -4919,9 +5003,21 @@ async def cb_normal_group_page(client: Client, query: CallbackQuery):
     logger.info(f"[CHILD BOT PAGINATION] bot=@{bot_username} session_id={session_id} target_page={target_page} total_groups={len(groups)} user_id={clicked_user_id}")
     markup = build_normal_group_keyboard(groups=groups, page=target_page, session_id=session_id, bot_username=bot_username)
     try:
-        from utils import schedule_filter_message_delete
-        await query.message.edit_reply_markup(reply_markup=markup)
-        schedule_filter_message_delete(client, query.message.chat.id, query.message.id, delay=1200)
+        from utils import schedule_filter_message_delete, extract_query_chat_msg, is_ephemeral_message, edit_ephemeral_group_message, schedule_ephemeral_message_delete
+        q_cid, q_mid = extract_query_chat_msg(query)
+        if q_cid and q_mid and (getattr(query.message, "ephemeral_message_id", None) or is_ephemeral_message(q_cid, q_mid)):
+            recv_u = getattr(getattr(query.message, "receiver_user", None), "id", None) or clicked_user_id
+            await edit_ephemeral_group_message(
+                client=client,
+                chat_id=q_cid,
+                message_id=q_mid,
+                receiver_user_id=recv_u,
+                reply_markup=markup
+            )
+            schedule_ephemeral_message_delete(client, q_cid, q_mid, recv_u, delay=180)
+        else:
+            await query.message.edit_reply_markup(reply_markup=markup)
+            schedule_filter_message_delete(client, query.message.chat.id, query.message.id, delay=1200)
     except MessageNotModified:
         pass
     await query.answer()
@@ -5182,8 +5278,24 @@ async def cb_normal_group_select(client: Client, query: CallbackQuery):
             target_poster = "https://files.catbox.moe/zck4ym.jpg"
 
     try:
-        from utils import schedule_filter_message_delete
+        from utils import schedule_filter_message_delete, extract_query_chat_msg, is_ephemeral_message, edit_ephemeral_group_message, schedule_ephemeral_message_delete
         if query.message:
+            chat_id, msg_id = extract_query_chat_msg(query)
+            if chat_id and msg_id and (getattr(query.message, "ephemeral_message_id", None) or is_ephemeral_message(chat_id, msg_id)):
+                recv_u = getattr(getattr(query.message, "receiver_user", None), "id", None) or clicked_user_id
+                await edit_ephemeral_group_message(
+                    client=client,
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    receiver_user_id=recv_u,
+                    photo=target_poster,
+                    caption=details_caption,
+                    reply_markup=markup
+                )
+                schedule_ephemeral_message_delete(client, chat_id, msg_id, recv_u, delay=180)
+                BUTTON_OWNERS[f"{chat_id}-{msg_id}"] = recv_u
+                await query.answer()
+                return
             chat_id = query.message.chat.id
             if target_poster:
                 if getattr(query.message, "photo", None) or getattr(query.message, "caption", None):
@@ -5327,8 +5439,24 @@ async def cb_normal_group_back(client: Client, query: CallbackQuery):
         thumb = fallback_poster
 
     try:
-        from utils import schedule_filter_message_delete
+        from utils import schedule_filter_message_delete, extract_query_chat_msg, is_ephemeral_message, edit_ephemeral_group_message, schedule_ephemeral_message_delete
         if query.message:
+            chat_id, msg_id = extract_query_chat_msg(query)
+            if chat_id and msg_id and (getattr(query.message, "ephemeral_message_id", None) or is_ephemeral_message(chat_id, msg_id)):
+                recv_u = getattr(getattr(query.message, "receiver_user", None), "id", None) or clicked_user_id
+                await edit_ephemeral_group_message(
+                    client=client,
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    receiver_user_id=recv_u,
+                    photo=thumb,
+                    caption=caption_text,
+                    reply_markup=markup
+                )
+                schedule_ephemeral_message_delete(client, chat_id, msg_id, recv_u, delay=180)
+                BUTTON_OWNERS[f"{chat_id}-{msg_id}"] = recv_u
+                await query.answer()
+                return
             chat_id = query.message.chat.id
             if getattr(query.message, "photo", None) or getattr(query.message, "caption", None):
                 if thumb:
@@ -5492,13 +5620,27 @@ async def cb_norm_get_all_file(client: Client, query: CallbackQuery):
             return await query.answer(url=start_url)
         except Exception as e:
             logger.warning(f"[NORM GETALL URL] query.answer(url=) failed: {e}. Falling back to button.")
-            from utils import schedule_filter_message_delete
-            fb_msg = await query.message.reply_text(
-                "📩 Open bot to get your files:",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📂 Open Bot", url=start_url)]])
-            )
-            if fb_msg:
-                schedule_filter_message_delete(client, fb_msg.chat.id, fb_msg.id, 60)
+            from utils import schedule_filter_message_delete, extract_query_chat_msg, is_ephemeral_message, send_ephemeral_group_message, schedule_ephemeral_message_delete
+            q_cid, q_mid = extract_query_chat_msg(query)
+            fb_mk = InlineKeyboardMarkup([[InlineKeyboardButton("📂 Open Bot", url=start_url)]])
+            if q_cid and (getattr(query.message, "ephemeral_message_id", None) or is_ephemeral_message(q_cid, q_mid)):
+                fb_msg = await send_ephemeral_group_message(
+                    client=client,
+                    chat_id=q_cid,
+                    receiver_user_id=user_id,
+                    text="📩 Open bot to get your files:",
+                    reply_markup=fb_mk,
+                    callback_query_id=query.id
+                )
+                if fb_msg and getattr(fb_msg, "id", None):
+                    schedule_ephemeral_message_delete(client, q_cid, fb_msg.id, user_id, delay=60)
+            else:
+                fb_msg = await query.message.reply_text(
+                    "📩 Open bot to get your files:",
+                    reply_markup=fb_mk
+                )
+                if fb_msg:
+                    schedule_filter_message_delete(client, fb_msg.chat.id, fb_msg.id, 60)
             return await query.answer()
 
     # User is in PM: Check Force Subscribe
