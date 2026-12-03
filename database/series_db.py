@@ -970,6 +970,49 @@ async def load_group_ephemeral_cache():
     except Exception as e:
         logger.warning(f"Failed to load group ephemeral cache: {e}")
 
+
+async def set_group_reply_guard(enabled: bool) -> bool:
+    """Persist Option 4 (block member-to-member replies in groups without muting)."""
+    val = bool(enabled)
+    await settings_col.update_one(
+        {"_id": "group_reply_guard"},
+        {"$set": {"enabled": val}},
+        upsert=True
+    )
+    try:
+        from utils import temp
+        temp.GROUP_REPLY_GUARD = val
+    except Exception:
+        pass
+    return val
+
+
+async def is_group_reply_guard() -> bool:
+    """Return whether member-to-member reply blocking in groups is enabled (defaults to True)."""
+    try:
+        from utils import temp
+        if hasattr(temp, "GROUP_REPLY_GUARD") and temp.GROUP_REPLY_GUARD is not None:
+            return bool(temp.GROUP_REPLY_GUARD)
+    except Exception:
+        pass
+
+    doc = await settings_col.find_one({"_id": "group_reply_guard"})
+    val = bool(doc.get("enabled", True)) if doc else True
+    try:
+        from utils import temp
+        temp.GROUP_REPLY_GUARD = val
+    except Exception:
+        pass
+    return val
+
+
+async def load_group_reply_guard_cache():
+    """Preload group reply guard setting into memory cache at startup."""
+    try:
+        await is_group_reply_guard()
+    except Exception as e:
+        logger.warning(f"Failed to load group reply guard cache: {e}")
+
 async def is_announcement_sent(announcement_key: str, filter_type: str = None, filter_id: str = None) -> bool:
     """Check if an announcement has already been sent for a series or movie."""
     key = str(announcement_key).strip()
