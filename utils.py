@@ -5040,7 +5040,9 @@ def extract_query_chat_msg(query, key: str = None) -> tuple[int, int]:
     """Safely extract (chat_id, msg_id) from a CallbackQuery, including ephemeral messages."""
     msg = getattr(query, "message", None)
     chat_id = getattr(getattr(msg, "chat", None), "id", None) if msg else None
-    msg_id = getattr(msg, "id", None) if msg else None
+    ep_mid = getattr(msg, "ephemeral_message_id", None) if msg else None
+    raw_mid = getattr(msg, "id", None) if msg else None
+    msg_id = ep_mid if ep_mid else raw_mid
 
     if (not chat_id or not msg_id) and key and "-" in str(key):
         try:
@@ -5056,6 +5058,20 @@ def extract_query_chat_msg(query, key: str = None) -> tuple[int, int]:
         ep_info = getattr(temp, "EPHEMERAL_MSG_BY_ID", {}).get(int(msg_id))
         if ep_info:
             chat_id = ep_info.get("chat_id")
+
+    # Ensure Kurigram-parsed ephemeral callbacks are tracked even across bot restarts
+    if ep_mid and chat_id:
+        try:
+            cid_i = int(chat_id)
+            mid_i = int(ep_mid)
+            if not is_ephemeral_message(cid_i, mid_i):
+                recv_u = getattr(msg, "receiver_user", None)
+                from_u = getattr(query, "from_user", None)
+                uid_i = int(getattr(recv_u, "id", None) or getattr(from_u, "id", None) or 0)
+                is_ph = bool(getattr(msg, "photo", None) or getattr(msg, "caption", None))
+                _register_ephemeral_message(getattr(query, "_client", None) or getattr(msg, "_client", None), cid_i, mid_i, uid_i, is_ph, _get_ephemeral_bot_token())
+        except Exception:
+            pass
 
     return int(chat_id or 0), int(msg_id or 0)
 
@@ -5116,7 +5132,7 @@ def _serialize_ephemeral_markup(reply_markup, strip_styles: bool = False) -> dic
             if not strip_styles:
                 style = getattr(btn, "style", None)
                 if style:
-                    b_dict["style"] = str(style)
+                    b_dict["style"] = str(getattr(style, "value", style))
                 icon_id = getattr(btn, "icon_custom_emoji_id", None)
                 if icon_id:
                     b_dict["icon_custom_emoji_id"] = str(icon_id)
@@ -5166,7 +5182,9 @@ def _register_ephemeral_message(client, chat_id: int, ephem_msg_id: int, receive
             client=client
         )
         if client and hasattr(client, "message_cache") and client.message_cache is not None:
-            client.message_cache[(cid, mid)] = syn_msg
+            mc = client.message_cache
+            if hasattr(mc, "__setitem__"):
+                mc[(cid, mid)] = syn_msg
         return syn_msg
     except Exception:
         class _MiniChat:
@@ -5852,6 +5870,119 @@ async def send_ephemeral_fsub_prompt(client, chat_id: int, user_id: int, req_key
         callback_query_id=callback_query_id
     )
     return False if sent else True
+
+
+_KURIGRAM_SHIMS_APPLIED = False
+
+
+def apply_kurigram_compat_shims():
+    """
+    Ensure full compatibility when running on Kurigram (Layer 234+ for Ephemeral Callbacks):
+    1. Translate legacy `disable_web_page_preview` kwarg -> `link_preview_options` on Message/CallbackQuery methods.
+    2. Polyfill Pyromod `Client.listen` & `Client.ask` used by admin wizards (/broadcast, /clone, /index, etc.).
+    """
+    global _KURIGRAM_SHIMS_APPLIED
+    if _KURIGRAM_SHIMS_APPLIED:
+        return
+    _KURIGRAM_SHIMS_APPLIED = True
+
+    import inspect
+    import functools
+    from pyrogram import Client as _PyroClient, filters as _pyro_filters, types as _pyro_types
+    from pyrogram.handlers import MessageHandler as _PyroMsgHandler
+
+    def _wrap_dwp(cls, method_name: str):
+        orig = getattr(cls, method_name, None)
+        if not orig or getattr(orig, "_vj_dwp_wrapped", False):
+            return
+        try:
+            sig = inspect.signature(orig)
+            if "disable_web_page_preview" in sig.parameters:
+                return
+        except Exception:
+            return
+
+        @functools.wraps(orig)
+        async def _wrapper(*args, **kwargs):
+            if "disable_web_page_preview" in kwargs:
+                dwp = kwargs.pop("disable_web_page_preview")
+                if dwp is not None and "link_preview_options" not in kwargs:
+                    lpo_cls = getattr(_pyro_types, "LinkPreviewOptions", None)
+                    if lpo_cls is not None:
+                        kwargs["link_preview_options"] = lpo_cls(is_disabled=bool(dwp))
+            return await orig(*args, **kwargs)
+
+        _wrapper._vj_dwp_wrapped = True
+        setattr(cls, method_name, _wrapper)
+
+    for _mname in ("reply", "reply_text", "edit", "edit_text"):
+        _wrap_dwp(_pyro_types.Message, _mname)
+    _wrap_dwp(_pyro_types.CallbackQuery, "edit_message_text")
+    _wrap_dwp(_PyroClient, "send_message")
+    _wrap_dwp(_PyroClient, "edit_message_text")
+
+    if not hasattr(_PyroClient, "listen"):
+        async def _compat_listen(self, chat_id=None, filters=None, user_id=None, timeout=None):
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+
+            async def _on_msg(c, message):
+                if fut.done():
+                    return
+                if chat_id is not None:
+                    msg_cid = getattr(getattr(message, "chat", None), "id", None)
+                    if isinstance(chat_id, int) and msg_cid != chat_id:
+                        return
+                if user_id is not None:
+                    msg_uid = getattr(getattr(message, "from_user", None), "id", None)
+                    if isinstance(user_id, int) and msg_uid != user_id:
+                        return
+                if filters is not None:
+                    try:
+                        matched = await filters(c, message)
+                        if not matched:
+                            return
+                    except Exception:
+                        return
+                fut.set_result(message)
+                try:
+                    message.stop_propagation()
+                except Exception:
+                    pass
+
+            handler = _PyroMsgHandler(_on_msg, _pyro_filters.incoming)
+            self.add_handler(handler, group=-999)
+            try:
+                if timeout is not None:
+                    return await asyncio.wait_for(fut, timeout=timeout)
+                return await fut
+            finally:
+                try:
+                    self.remove_handler(handler, group=-999)
+                except Exception:
+                    pass
+
+        _PyroClient.listen = _compat_listen
+
+    if not hasattr(_PyroClient, "ask"):
+        async def _compat_ask(self, chat_id, text, filters=None, timeout=None, *args, **kwargs):
+            listener_filters = filters
+            sent = await self.send_message(chat_id, text, *args, **kwargs)
+            resp = await self.listen(chat_id=chat_id, filters=listener_filters, timeout=timeout)
+            try:
+                setattr(resp, "sent_message", sent)
+            except Exception:
+                pass
+            return resp
+
+        _PyroClient.ask = _compat_ask
+
+
+try:
+    apply_kurigram_compat_shims()
+except Exception:
+    pass
+
 
 
 
