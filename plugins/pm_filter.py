@@ -7450,10 +7450,18 @@ def register_normal_filter_handlers(child_bot: Client) -> int:
     from pyrogram.handlers import MessageHandler, CallbackQueryHandler
     from info import ADMINS
 
-    # Reset group 0 and group -1 handlers to prevent duplicate accumulation
+    # Reset group 0, -1, and -50 handlers to prevent duplicate accumulation
     if hasattr(child_bot, "dispatcher") and hasattr(child_bot.dispatcher, "groups"):
         child_bot.dispatcher.groups[0] = []
         child_bot.dispatcher.groups[-1] = []
+        child_bot.dispatcher.groups[-50] = []
+
+    # Priority -50: Group Member-to-Member Reply Guard (no mute)
+    from plugins.series import group_reply_guard_handler
+    child_bot.add_handler(
+        MessageHandler(group_reply_guard_handler, filters.group & filters.incoming),
+        group=-50
+    )
 
     # Priority -1: Stop Files bottom keyboard action
     child_bot.add_handler(
