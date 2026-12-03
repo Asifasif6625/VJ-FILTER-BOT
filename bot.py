@@ -34,8 +34,11 @@ from TechVJ.util.keepalive import ping_server
 from TechVJ.bot.clients import initialize_clients
 
 print("### VJ BOT MOVIE SERIES FIX V6 ACTIVE ###", flush=True)
-TechVJBot.start()
-loop = asyncio.get_event_loop()
+try:
+    loop = asyncio.get_event_loop()
+except RuntimeError:
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
 
 
 async def start():
@@ -53,6 +56,7 @@ async def start():
     print('### VJ BOT MOVIE SERIES FIX V6 ACTIVE ###', flush=True)
     logging.warning('### VJ BOT MOVIE SERIES FIX V6 ACTIVE ###')
     print('Initializing Your Bot')
+    await TechVJBot.start()
     bot_info = await TechVJBot.get_me()
     await initialize_clients()
     if ON_HEROKU:
