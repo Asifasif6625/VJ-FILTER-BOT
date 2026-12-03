@@ -7,7 +7,7 @@ import logging
 import asyncio
 import re
 import random
-from pyrogram import Client, emoji, enums
+from pyrogram import Client, enums
 from pyrogram.errors import QueryIdInvalid
 from pyrogram.types import (
     InlineKeyboardButton,
