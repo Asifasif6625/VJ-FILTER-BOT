@@ -46,8 +46,16 @@ def is_button_owner(query: CallbackQuery, key: str) -> tuple[bool, str | None]:
     """Check if the user clicking the button is the original requester."""
     click_user = query.from_user.id
     chat_id = query.message.chat.id if (query.message and query.message.chat) else None
-    message_id = query.message.id if query.message else None
+    ep_mid = getattr(query.message, "ephemeral_message_id", None) if query.message else None
+    message_id = ep_mid if ep_mid else (query.message.id if query.message else None)
     bot_id = getattr(temp, "ME", None)
+
+    # Ephemeral messages are strictly private to receiver_user in the group
+    recv_user = getattr(query.message, "receiver_user", None) if query.message else None
+    if recv_user and getattr(recv_user, "id", None):
+        if click_user == recv_user.id:
+            return True, None
+        return False, "this is not your button 😊"
 
     # In PM (private chat), the user clicking is ALWAYS the owner of their PM session
     if query.message and query.message.chat and query.message.chat.type == enums.ChatType.PRIVATE:
@@ -820,12 +828,12 @@ async def _edit_movie_callback_card(client: Client, query: CallbackQuery, key: s
     """Edit a Super Movie navigation card cleanly whether it is ephemeral or standard."""
     from utils import extract_query_chat_msg, is_ephemeral_message, edit_ephemeral_group_message, schedule_filter_message_delete
     chat_id, msg_id = extract_query_chat_msg(query, key)
-    if is_ephemeral_message(chat_id, msg_id):
+    if is_ephemeral_message(chat_id, msg_id) or getattr(query.message, "ephemeral_message_id", None):
         await edit_ephemeral_group_message(
             client=client,
             chat_id=chat_id,
             message_id=msg_id,
-            receiver_user_id=query.from_user.id,
+            receiver_user_id=getattr(getattr(query.message, "receiver_user", None), "id", None) or query.from_user.id,
             caption=cap,
             reply_markup=markup
         )
