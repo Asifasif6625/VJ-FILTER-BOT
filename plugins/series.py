@@ -9503,12 +9503,12 @@ async def process_movie_deeplink(client: Client, message: Message, movie_key: st
 async def _edit_series_callback_card(client: Client, query: CallbackQuery, chat_id: int, msg_id: int, cap: str, markup: InlineKeyboardMarkup):
     """Edit a Super Series navigation card cleanly whether it is ephemeral or standard."""
     from utils import is_ephemeral_message, edit_ephemeral_group_message, schedule_filter_message_delete
-    if is_ephemeral_message(chat_id, msg_id):
+    if is_ephemeral_message(chat_id, msg_id) or getattr(query.message, "ephemeral_message_id", None):
         await edit_ephemeral_group_message(
             client=client,
             chat_id=chat_id,
             message_id=msg_id,
-            receiver_user_id=query.from_user.id,
+            receiver_user_id=getattr(getattr(query.message, "receiver_user", None), "id", None) or query.from_user.id,
             caption=cap,
             reply_markup=markup
         )
