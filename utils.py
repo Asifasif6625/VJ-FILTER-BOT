@@ -4,7 +4,10 @@
 
 import logging, asyncio, os, re, random, pytz, aiohttp, requests, string, json, http.client
 from info import *
-from imdb import Cinemagoer 
+try:
+    from imdb import Cinemagoer
+except Exception:
+    Cinemagoer = None
 from pyrogram.types import Message, InlineKeyboardButton, InlineKeyboardMarkup
 from pyrogram import enums
 from pyrogram.errors import *
@@ -27,16 +30,20 @@ print(f"### UTILS.PY PATH = {os.path.abspath(__file__)} ###", flush=True)
 join_db = JoinReqs
 BTN_URL_REGEX = re.compile(r"(\[([^\[]+?)\]\((buttonurl|buttonalert):(?:/{0,2})(.+?)(:same)?\))")
 
-try:
-    imdb = Cinemagoer(uri="sqlite:///cinemagoer.db")
-except Exception:
-    try:
-        imdb = Cinemagoer(uri="sqlite:////tmp/cinemagoer.db")
-    except Exception:
+imdb = None
+if Cinemagoer is not None:
+    for _cg_kwargs in (
+        {"accessSystem": "https"},
+        {"accessSystem": "http"},
+        {},
+        {"uri": "sqlite:///cinemagoer.db"},
+        {"uri": "sqlite:////tmp/cinemagoer.db"},
+    ):
         try:
-            imdb = Cinemagoer(accessSystem="http")
+            imdb = Cinemagoer(**_cg_kwargs)
+            break
         except Exception:
-            imdb = Cinemagoer() 
+            continue
 TOKENS = {}
 VERIFIED = {}
 BANNED = {}
@@ -3304,7 +3311,7 @@ async def get_poster(query, bulk=False, id=False, file=None):
             except Exception as fe:
                 logger.warning(f"IMDb suggestion search failed for '{title}': {fe}")
 
-            if not movieid:
+            if not movieid and imdb is not None:
                 try:
                     search_results = await asyncio.wait_for(
                         asyncio.to_thread(imdb.search_movie, title.lower(), results=10),
@@ -3331,13 +3338,14 @@ async def get_poster(query, bulk=False, id=False, file=None):
                 return None
 
         movie = None
-        try:
-            movie = await asyncio.wait_for(
-                asyncio.to_thread(imdb.get_movie, movieid),
-                timeout=8.0
-            )
-        except Exception as e:
-            logger.warning(f"Cinemagoer get_movie error for {movieid}: {e}")
+        if imdb is not None:
+            try:
+                movie = await asyncio.wait_for(
+                    asyncio.to_thread(imdb.get_movie, movieid),
+                    timeout=8.0
+                )
+            except Exception as e:
+                logger.warning(f"Cinemagoer get_movie error for {movieid}: {e}")
 
         if movie and movie.get("title"):
             if movie.get("original air date"):
