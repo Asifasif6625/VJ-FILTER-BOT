@@ -5347,6 +5347,14 @@ async def edit_ephemeral_group_message(
             }
         }
         new_is_photo = True
+    elif caption is None and text is None and reply_markup is not None:
+        method = "editEphemeralMessageReplyMarkup"
+        base_payload = {
+            "chat_id": cid,
+            "receiver_user_id": uid,
+            "ephemeral_message_id": mid
+        }
+        new_is_photo = is_photo
     elif is_photo:
         method = "editEphemeralMessageCaption"
         base_payload = {
@@ -6020,10 +6028,7 @@ def apply_kurigram_compat_shims():
                     except Exception:
                         return
                 fut.set_result(message)
-                try:
-                    message.stop_propagation()
-                except Exception:
-                    pass
+                message.stop_propagation()
 
             handler = _PyroMsgHandler(_on_msg, _pyro_filters.incoming)
             self.add_handler(handler, group=-999)
