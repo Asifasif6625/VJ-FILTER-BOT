@@ -105,6 +105,7 @@ class temp(object):
     DISTRIBUTION_CHANNEL = None
     SUPER_FILTER_ENABLED = True
     GROUP_EPHEMERAL_MODE = None
+    GROUP_REPLY_GUARD = None
     EPHEMERAL_MESSAGES = {}
     EPHEMERAL_MSG_BY_ID = {}
     GLOBAL_SERIES_THUMBNAIL = None
@@ -5526,17 +5527,51 @@ async def _refresh_native_bot_file_id(client, raw_file_id: str, chat_id_coord=No
     return None
 
 
+_EPHEMERAL_DELETE_TASKS = {}
+
+
+async def _delete_ephemeral_after(client, chat_id: int, message_id: int, receiver_user_id: int, delay: int = 240):
+    key = (int(chat_id), int(message_id), int(receiver_user_id))
+    try:
+        await asyncio.sleep(delay)
+        await delete_ephemeral_group_message(client, int(chat_id), int(message_id), receiver_user_id=int(receiver_user_id))
+    except asyncio.CancelledError:
+        pass
+    except Exception as ex:
+        logger.debug(f"[EPHEMERAL AUTO DELETE ERROR] chat={chat_id} mid={message_id} err={ex}")
+    finally:
+        _EPHEMERAL_DELETE_TASKS.pop(key, None)
+
+
+def schedule_ephemeral_message_delete(client, chat_id: int, message_id: int, receiver_user_id: int, delay: int = 240):
+    """Schedule auto-deletion of an ephemeral group message via deleteEphemeralMessage after `delay` seconds."""
+    if not chat_id or not message_id or not receiver_user_id or delay <= 0:
+        return None
+    key = (int(chat_id), int(message_id), int(receiver_user_id))
+    old = _EPHEMERAL_DELETE_TASKS.get(key)
+    if old and not old.done():
+        try:
+            old.cancel()
+        except Exception:
+            pass
+    task = asyncio.create_task(_delete_ephemeral_after(client, int(chat_id), int(message_id), int(receiver_user_id), delay))
+    _EPHEMERAL_DELETE_TASKS[key] = task
+    return task
+
+
 async def send_ephemeral_file_in_group(
     client,
     chat_id: int,
     receiver_user_id: int,
     file_doc: dict | str,
     caption: str = "",
-    callback_query_id: str = None
+    callback_query_id: str = None,
+    auto_delete_delay: int = 240
 ) -> bool:
     """
     Send a media file (document/video/audio) inside a group as an ephemeral message
-    visible ONLY to `receiver_user_id`. Handles FloodWait and cross-bot file_id refresh.
+    visible ONLY to `receiver_user_id`. Handles FloodWait, cross-bot file_id refresh,
+    and automatic ephemeral deletion after `auto_delete_delay` seconds.
     """
     import aiohttp
 
@@ -5570,6 +5605,12 @@ async def send_ephemeral_file_in_group(
             async with sess.post(f"https://api.telegram.org/bot{bot_tok}/{api_method}", json=payload, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 res_json = await resp.json()
                 if res_json.get("ok"):
+                    res_obj = res_json.get("result") or {}
+                    ephem_id = res_obj.get("ephemeral_message_id") or res_obj.get("message_id")
+                    if ephem_id:
+                        _register_ephemeral_message(client, int(chat_id), ephem_id, int(receiver_user_id), True, bot_tok)
+                        if auto_delete_delay and auto_delete_delay > 0:
+                            schedule_ephemeral_message_delete(client, int(chat_id), ephem_id, int(receiver_user_id), delay=auto_delete_delay)
                     return True, "", 0
                 desc = str(res_json.get("description", ""))
                 retry_after = int((res_json.get("parameters") or {}).get("retry_after", 0) or 0)
@@ -5720,13 +5761,15 @@ async def deliver_super_files_ephemeral_in_group(
                 f"<i>👁 Sending {total_files} file(s) here (Only visible to you)...</i>"
             )
 
-    await send_ephemeral_group_message(
+    hdr_msg = await send_ephemeral_group_message(
         client=client,
         chat_id=chat_id,
         receiver_user_id=user_id,
         text=header_text,
         callback_query_id=callback_query_id
     )
+    if hdr_msg and getattr(hdr_msg, "id", None):
+        schedule_ephemeral_message_delete(client, chat_id, hdr_msg.id, user_id, delay=240)
 
     ep_titles_map = {}
     file_ep_info = []
@@ -5763,7 +5806,7 @@ async def deliver_super_files_ephemeral_in_group(
 
     delivered = 0
     for idx, fdoc in enumerate(ordered_files, 1):
-        fname = html.escape(str(fdoc.get("file_name", "File")).strip()[:900])
+        fname = html.escape(str(fdoc.get("file_name", "File")).strip()[:250])
         fsize = get_size(fdoc.get("file_size", 0)) if fdoc.get("file_size") else "Unknown Size"
         raw_lang = fdoc.get("language") or language or "Unknown"
         lang_str = html.escape(str(raw_lang).strip())
@@ -5782,7 +5825,8 @@ async def deliver_super_files_ephemeral_in_group(
                 f"o Codec: {codec_str}\n"
                 f"o Episode Title: {ep_title}\n"
                 f"o File Size: {fsize}\n\n"
-                f"<blockquote>👁 Only visible to you • Forward to Saved Messages to keep!</blockquote>"
+                f"<blockquote>👁 Only visible to you • Auto-deletes in 4 minutes • Forward to Saved Messages to keep &amp; download!\n"
+                f"📌 ഇത് നിങ്ങൾക്ക് മാത്രമേ കാണാൻ സാധിക്കൂ • 4 മിനിറ്റിനുള്ളിൽ ഓട്ടോമാറ്റിക്കായി ഡിലീറ്റ് ആകും • സേവ് ചെയ്യാനും ഡൗൺലോഡ് ചെയ്യാനും Saved Messages-ലേക്ക് Forward ചെയ്യുക!</blockquote>"
             )
         else:
             cap = (
@@ -5791,7 +5835,8 @@ async def deliver_super_files_ephemeral_in_group(
                 f"⇝ Language: {lang_str}\n"
                 f"⇝ Total: {idx}/{total_files}\n\n"
                 f"❧ https://t.me/+5RSSPoQTypk3ZmE1</i>\n\n"
-                f"<blockquote>👁 Only visible to you • Forward to Saved Messages to keep!</blockquote>"
+                f"<blockquote>👁 Only visible to you • Auto-deletes in 4 minutes • Forward to Saved Messages to keep &amp; download!\n"
+                f"📌 ഇത് നിങ്ങൾക്ക് മാത്രമേ കാണാൻ സാധിക്കൂ • 4 മിനിറ്റിനുള്ളിൽ ഓട്ടോമാറ്റിക്കായി ഡിലീറ്റ് ആകും • സേവ് ചെയ്യാനും ഡൗൺലോഡ് ചെയ്യാനും Saved Messages-ലേക്ക് Forward ചെയ്യുക!</blockquote>"
             )
 
         ok = await send_ephemeral_file_in_group(
@@ -5799,11 +5844,33 @@ async def deliver_super_files_ephemeral_in_group(
             chat_id=chat_id,
             receiver_user_id=user_id,
             file_doc=fdoc,
-            caption=cap
+            caption=cap,
+            auto_delete_delay=240
         )
         if ok:
             delivered += 1
         await asyncio.sleep(0.25)
+
+    if delivered > 0:
+        ended_text = (
+            f"✅ <b>All {delivered}/{total_files} file(s) sent!</b>\n\n"
+            f"<blockquote>👁 <b>Only Visible To You</b>\n"
+            f"• These files are visible <b>ONLY to you</b> in this group.\n"
+            f"• ⏳ <b>Auto Delete:</b> All sent files &amp; messages will be automatically deleted after <b>4 minutes</b>.\n"
+            f"• 💾 <b>Save &amp; Download:</b> Forward the files to your <b>Saved Messages</b> to keep and download them anytime!\n\n"
+            f"📌 <b>ശ്രദ്ധിക്കുക (Only Visible To You)</b>\n"
+            f"• ഈ ഫയലുകൾ ഗ്രൂപ്പിൽ <b>നിങ്ങൾക്ക് മാത്രമേ</b> കാണാൻ കഴിയൂ (മറ്റുള്ളവർക്ക് കാണില്ല).\n"
+            f"• ⏳ <b>ഓട്ടോമാറ്റിക് ഡിലീറ്റ്:</b> അയച്ച എല്ലാ ഫയലുകളും മെസ്സേജുകളും <b>4 മിനിറ്റിനുള്ളിൽ</b> ഓട്ടോമാറ്റിക്കായി ഡിലീറ്റ് ആകും.\n"
+            f"• 💾 <b>സേവ് &amp; ഡൗൺലോഡ്:</b> ഫയലുകൾ നഷ്ടപ്പെടാതിരിക്കാനും ഡൗൺലോഡ് ചെയ്യാനും അവ നിങ്ങളുടെ <b>Saved Messages</b>-ലേക്ക് Forward ചെയ്യുക!</blockquote>"
+        )
+        end_msg = await send_ephemeral_group_message(
+            client=client,
+            chat_id=chat_id,
+            receiver_user_id=user_id,
+            text=ended_text
+        )
+        if end_msg and getattr(end_msg, "id", None):
+            schedule_ephemeral_message_delete(client, chat_id, end_msg.id, user_id, delay=240)
 
     return delivered
 
