@@ -6646,35 +6646,60 @@ def apply_kurigram_compat_shims():
     from pyrogram import Client as _PyroClient, filters as _pyro_filters, types as _pyro_types
     from pyrogram.handlers import MessageHandler as _PyroMsgHandler
 
-    def _wrap_dwp(cls, method_name: str):
+    def _wrap_compat(cls, method_name: str, is_bound_msg: bool = False):
         orig = getattr(cls, method_name, None)
         if not orig or getattr(orig, "_vj_dwp_wrapped", False):
             return
         try:
             sig = inspect.signature(orig)
-            if "disable_web_page_preview" in sig.parameters:
-                return
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
         except Exception:
             return
 
+        need_dwp = (not has_var_kw) and ("disable_web_page_preview" not in params)
+        has_rtmid = has_var_kw or ("reply_to_message_id" in params)
+        has_rp = has_var_kw or ("reply_parameters" in params)
+        has_quote = has_var_kw or ("quote" in params)
+
         @functools.wraps(orig)
         async def _wrapper(*args, **kwargs):
-            if "disable_web_page_preview" in kwargs:
+            if need_dwp and "disable_web_page_preview" in kwargs:
                 dwp = kwargs.pop("disable_web_page_preview")
                 if dwp is not None and "link_preview_options" not in kwargs:
                     lpo_cls = getattr(_pyro_types, "LinkPreviewOptions", None)
                     if lpo_cls is not None:
                         kwargs["link_preview_options"] = lpo_cls(is_disabled=bool(dwp))
-            return await orig(*args, **kwargs)
+            if "reply_to_message_id" in kwargs:
+                rtm_id = kwargs.get("reply_to_message_id")
+                if is_bound_msg or not has_rtmid:
+                    kwargs.pop("reply_to_message_id", None)
+                    if rtm_id:
+                        if is_bound_msg and has_quote and "quote" not in kwargs:
+                            kwargs["quote"] = True
+                        elif (not is_bound_msg) and has_rp and "reply_parameters" not in kwargs:
+                            rp_cls = getattr(_pyro_types, "ReplyParameters", None)
+                            if rp_cls is not None:
+                                try:
+                                    kwargs["reply_parameters"] = rp_cls(message_id=int(rtm_id))
+                                except Exception:
+                                    pass
+            try:
+                return await orig(*args, **kwargs)
+            except TypeError as te:
+                if "reply_to_message_id" in str(te) and "reply_to_message_id" in kwargs:
+                    kwargs.pop("reply_to_message_id", None)
+                    return await orig(*args, **kwargs)
+                raise
 
         _wrapper._vj_dwp_wrapped = True
         setattr(cls, method_name, _wrapper)
 
-    for _mname in ("reply", "reply_text", "edit", "edit_text"):
-        _wrap_dwp(_pyro_types.Message, _mname)
-    _wrap_dwp(_pyro_types.CallbackQuery, "edit_message_text")
-    _wrap_dwp(_PyroClient, "send_message")
-    _wrap_dwp(_PyroClient, "edit_message_text")
+    for _mname in ("reply", "reply_text", "reply_photo", "reply_document", "reply_video", "edit", "edit_text"):
+        _wrap_compat(_pyro_types.Message, _mname, is_bound_msg=_mname.startswith("reply"))
+    _wrap_compat(_pyro_types.CallbackQuery, "edit_message_text", is_bound_msg=False)
+    for _cname in ("send_message", "send_photo", "send_document", "send_video", "edit_message_text"):
+        _wrap_compat(_PyroClient, _cname, is_bound_msg=False)
 
     if not hasattr(_PyroClient, "listen"):
         async def _compat_listen(self, chat_id=None, filters=None, user_id=None, timeout=None):
