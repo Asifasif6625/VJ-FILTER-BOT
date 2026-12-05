@@ -1987,7 +1987,7 @@ async def fetch_auto_series_metadata(client: Client, chat_id: int | str, loading
 
         try:
             from database.series_db import schedule_delayed_filter_announcement
-            await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=60)
+            await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=5)
         except Exception as ae:
             logger.warning(f"[AUTO SERIES ANNOUNCEMENT ERROR] {ae}")
 
@@ -4504,6 +4504,42 @@ async def apply_telegram_bot_api_reply_markup(
         return {"ok": False, "description": str(e)}
 
 
+def _truncate_text(text: str, max_len: int) -> str:
+    """Truncates text with an ellipsis when it exceeds max_len characters."""
+    s = str(text or "")
+    if len(s) <= max_len:
+        return s
+    return s[: max(0, max_len - 3)].rstrip() + "..."
+
+
+def _build_announcement_caption(
+    emoji: str,
+    label: str,
+    title: str,
+    year: str,
+    lang_str: str,
+    qual_str: str,
+    max_len: int = 1020,
+) -> str:
+    """Builds an HTML announcement caption capped safely under Telegram's 1024-char sendPhoto limit."""
+    clean_year = html.escape(year if year and year != "N/A" else "N/A")
+    title_limit, lang_limit, qual_limit = 180, 200, 200
+    for _ in range(4):
+        caption = (
+            f"{emoji} <b>{label}:</b> <code>{html.escape(_truncate_text(title, title_limit))}</code>\n"
+            f"📅 <b>Year:</b> <code>{clean_year}</code>\n"
+            f"🌐 <b>Languages:</b> <code>{html.escape(_truncate_text(lang_str, lang_limit))}</code>\n"
+            f"💿 <b>Quality:</b> <code>{html.escape(_truncate_text(qual_str, qual_limit))}</code>\n\n"
+            f"<blockquote>⚡ <b>Click Download button below to get files!</b></blockquote>"
+        )
+        if len(caption) <= max_len:
+            return caption
+        title_limit = max(60, title_limit // 2)
+        lang_limit = max(60, lang_limit // 2)
+        qual_limit = max(60, qual_limit // 2)
+    return caption[:max_len]
+
+
 async def announce_filter_created(client: Client, filter_type: str = "series", filter_id: str = None, force: bool = False) -> bool:
     """
     Sends an announcement message/photo to the configured announcement channel.
@@ -4596,13 +4632,7 @@ async def announce_filter_created(client: Client, filter_type: str = "series", f
                 button_text=btn_text
             )
 
-            caption = (
-                f"📺 <b>Series:</b> <code>{html.escape(name)}</code>\n"
-                f"📅 <b>Year:</b> <code>{html.escape(year if year and year != 'N/A' else 'N/A')}</code>\n"
-                f"🌐 <b>Languages:</b> <code>{html.escape(lang_str)}</code>\n"
-                f"💿 <b>Quality:</b> <code>{html.escape(qual_str)}</code>\n\n"
-                f"<blockquote>⚡ <b>Click Download button below to get files!</b></blockquote>"
-            )
+            caption = _build_announcement_caption("📺", "Series", name, year, lang_str, qual_str)
 
         elif filter_type == "movie":
             movie = await get_super_movie(filter_id)
@@ -4646,13 +4676,7 @@ async def announce_filter_created(client: Client, filter_type: str = "series", f
                 button_text=btn_text
             )
 
-            caption = (
-                f"🎬 <b>Movie:</b> <code>{html.escape(title)}</code>\n"
-                f"📅 <b>Year:</b> <code>{html.escape(year if year and year != 'N/A' else 'N/A')}</code>\n"
-                f"🌐 <b>Languages:</b> <code>{html.escape(lang_str)}</code>\n"
-                f"💿 <b>Quality:</b> <code>{html.escape(qual_str)}</code>\n\n"
-                f"<blockquote>⚡ <b>Click Download button below to get files!</b></blockquote>"
-            )
+            caption = _build_announcement_caption("🎬", "Movie", title, year, lang_str, qual_str)
         else:
             return False
 
@@ -7277,7 +7301,7 @@ async def _process_auto_batch_movie_files(client: Client, target_msgs: list, uid
         await super_movies_col.update_one({"_id": ObjectId(movie_id)}, update_ops)
 
         try:
-            await schedule_delayed_filter_announcement(filter_type="movie", filter_id=str(movie_id), delay=60)
+            await schedule_delayed_filter_announcement(filter_type="movie", filter_id=str(movie_id), delay=5)
         except Exception as ae:
             logger.warning(f"[AUTO MOVIE BATCH ANNOUNCEMENT ERROR] {ae}")
 
@@ -7385,7 +7409,7 @@ async def _process_auto_batch_series_files(client: Client, target_msgs: list, ui
             }
         )
         try:
-            await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=60)
+            await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=5)
         except Exception as ae:
             logger.warning(f"[AUTO SERIES BATCH ANNOUNCEMENT ERROR] {ae}")
 
@@ -7964,9 +7988,9 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
         temp.MOVIE_WIZARD.pop(uid, None)
 
         try:
-            if movie_id:
+            if movie_id and not is_cs:
                 from database.series_db import schedule_delayed_filter_announcement
-                await schedule_delayed_filter_announcement(filter_type="movie", filter_id=str(movie_id), delay=60)
+                await schedule_delayed_filter_announcement(filter_type="movie", filter_id=str(movie_id), delay=5)
         except Exception as ae:
             logger.warning(f"[MANUAL MOVIE ANNOUNCEMENT ERROR] {ae}")
 
@@ -8380,7 +8404,7 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
         try:
             if series_id:
                 from database.series_db import schedule_delayed_filter_announcement
-                await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=60)
+                await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=5)
         except Exception as ae:
             logger.warning(f"[MANUAL SERIES ANNOUNCEMENT ERROR] {ae}")
 
@@ -8917,7 +8941,7 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
         temp.SERIES_WIZARD.pop(uid, None)
         try:
             from database.series_db import schedule_delayed_filter_announcement
-            await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=60)
+            await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=5)
         except Exception:
             pass
 
@@ -9119,7 +9143,7 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
             logger.info(f"[SERIES SEARCH VERIFY] name={wiz['name']} series_id={series_id}")
             try:
                 from database.series_db import schedule_delayed_filter_announcement
-                await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=60)
+                await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=5)
             except Exception as ae:
                 logger.warning(f"[MANUAL SERIES CREATE ANNOUNCEMENT ERROR] {ae}")
             clear_wizard_session(uid)
@@ -9231,7 +9255,7 @@ async def auto_movie_callbacks(client: Client, query: CallbackQuery):
 
         try:
             from database.series_db import schedule_delayed_filter_announcement
-            await schedule_delayed_filter_announcement(filter_type="movie", filter_id=str(movie_id), delay=60)
+            await schedule_delayed_filter_announcement(filter_type="movie", filter_id=str(movie_id), delay=5)
         except Exception as ae:
             logger.warning(f"[AUTO MOVIE ANNOUNCEMENT ERROR] {ae}")
 
