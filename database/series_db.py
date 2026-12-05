@@ -4,6 +4,7 @@
 
 import re
 import time
+import asyncio
 import logging
 import unicodedata
 from datetime import datetime
@@ -1127,11 +1128,27 @@ async def save_announcement(filter_id: str, channel_id: int | str, message_id: i
         "sent": True,
         "sent_at": datetime.utcnow()
     }
-    await announcements_col.update_one(
-        {"$or": [{"announcement_key": announcement_key}, {"series_id": actual_id}]},
-        {"$set": doc},
-        upsert=True
-    )
+    try:
+        await announcements_col.update_one(
+            {"$or": [{"announcement_key": announcement_key}, {"series_id": actual_id}]},
+            {"$set": doc},
+            upsert=True
+        )
+    except Exception:
+        # Handle unique index collisions on series_id / announcement_key across legacy docs
+        try:
+            res = await announcements_col.update_one(
+                {"series_id": actual_id},
+                {"$set": doc}
+            )
+            if res.matched_count == 0:
+                await announcements_col.update_one(
+                    {"announcement_key": announcement_key},
+                    {"$set": doc},
+                    upsert=True
+                )
+        except Exception as e:
+            logger.warning(f"[SAVE ANNOUNCEMENT FALLBACK ERROR] {announcement_key}: {e}")
     if ftype == "series":
         try:
             await series_col.update_one(
@@ -1191,10 +1208,10 @@ async def delete_announcement(identifier: str, filter_type: str = None) -> dict 
                 pass
 
 
-async def schedule_delayed_filter_announcement(filter_type: str, filter_id: str, delay: int = 60):
+async def schedule_delayed_filter_announcement(filter_type: str, filter_id: str, delay: int = 5):
     """
-    Schedules an announcement with a debounce timer (default 60 seconds).
-    If more files or episodes arrive within the window, the timer waits until 60 seconds of quiet.
+    Schedules an announcement with a debounce timer (default 5 seconds).
+    If more files or episodes arrive within the window, the timer waits until quiet before dispatching.
     Then dispatches the announcement with the divider sticker to the announcement channel.
     """
     import time
@@ -1209,7 +1226,10 @@ async def schedule_delayed_filter_announcement(filter_type: str, filter_id: str,
         existing_task = temp.PENDING_ANNOUNCEMENTS[key].get("task")
         if existing_task and not existing_task.done():
             temp.PENDING_ANNOUNCEMENTS[key]["last_file_time"] = now
-            logger.info(f"[ANNOUNCEMENT DEBOUNCE] Updated last_file_time for {key} (delay={delay}s)")
+            prev_delay = temp.PENDING_ANNOUNCEMENTS[key].get("delay", delay)
+            if delay < prev_delay:
+                temp.PENDING_ANNOUNCEMENTS[key]["delay"] = delay
+            logger.info(f"[ANNOUNCEMENT DEBOUNCE] Updated last_file_time for {key} (delay={temp.PENDING_ANNOUNCEMENTS[key]['delay']}s)")
             return
         temp.PENDING_ANNOUNCEMENTS.pop(key, None)
 
@@ -1248,9 +1268,9 @@ async def schedule_delayed_filter_announcement(filter_type: str, filter_id: str,
                 logger.info(f"[ANNOUNCEMENT DEBOUNCE SKIP] Already sent for {key}")
                 return
 
-            # Dispatch announcement
+            # Dispatch announcement (prefer active Delivery Bot, matching normal announcement worker)
             from utils import get_active_delivery_bot
-            deliv_bot = getattr(temp, "BOT", None) or get_active_delivery_bot()
+            deliv_bot = get_active_delivery_bot() or getattr(temp, "BOT", None)
             from plugins.series import announce_filter_created
             sent_ok = await announce_filter_created(client=deliv_bot, filter_type=filter_type, filter_id=str(filter_id), force=True)
             if sent_ok:
@@ -2626,9 +2646,10 @@ async def sync_movie_filter_for_files(file_docs, *, trigger="file_add"):
                     "updated_at": datetime.utcnow()
                 }
             }
+            was_coming_soon = bool(movie.get("coming_soon") or movie.get("status") == "coming_soon")
             if new_fids:
                 update_op["$addToSet"] = {"file_ids": {"$each": new_fids}}
-                if movie.get("coming_soon") or movie.get("status") == "coming_soon":
+                if was_coming_soon:
                     update_op["$set"]["status"] = "active"
                     update_op["$set"]["coming_soon"] = False
                     logger.info(f"[COMING SOON ACTIVATED] super movie {title} activated with {len(new_fids)} new files via sync")
@@ -2639,6 +2660,13 @@ async def sync_movie_filter_for_files(file_docs, *, trigger="file_add"):
             update_op["$set"]["qualities"] = merged_quals
 
             await super_movies_col.update_one({"_id": ObjectId(mid)}, update_op)
+
+            if new_fids and (was_coming_soon or not movie.get("announcement_sent")):
+                try:
+                    if not await is_announcement_sent(f"movie:{mid}", filter_type="movie", filter_id=str(mid)):
+                        await schedule_delayed_filter_announcement(filter_type="movie", filter_id=str(mid), delay=10)
+                except Exception as ae:
+                    logger.warning(f"[AUTO MOVIE SYNC ANNOUNCEMENT ERROR] {ae}")
 
             total_files = len(existing_fids) + len(new_fids)
             logger.info(
@@ -2814,12 +2842,20 @@ async def sync_series_filter_for_files(file_docs, *, trigger="file_add"):
                 if qual and qual != "Unknown" and qual not in (series_doc.get("qualities") or []):
                     update_fields.setdefault("$addToSet", {})["qualities"] = qual
 
-                if series_doc.get("coming_soon") or series_doc.get("status") == "coming_soon":
+                was_coming_soon = bool(series_doc.get("coming_soon") or series_doc.get("status") == "coming_soon")
+                if was_coming_soon:
                     update_fields.setdefault("$set", {})["status"] = "active"
                     update_fields.setdefault("$set", {})["coming_soon"] = False
 
                 if update_fields:
                     await series_col.update_one({"_id": ObjectId(series_id)}, update_fields)
+
+                if was_coming_soon or not series_doc.get("announcement_sent"):
+                    try:
+                        if not await is_announcement_sent(f"series:{series_id}", filter_type="series", filter_id=str(series_id)):
+                            await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=10)
+                    except Exception as ae:
+                        logger.warning(f"[AUTO SERIES SYNC ANNOUNCEMENT ERROR] {ae}")
                 break
         except Exception as e:
             logger.error(f"[AUTO SERIES FILTER SYNC ERROR] {e}", exc_info=True)
