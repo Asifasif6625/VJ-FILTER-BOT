@@ -400,36 +400,31 @@ async def resolve_normal_group_poster(g: dict) -> str:
         _INLINE_POSTER_CACHE[cache_key] = grp_poster
         return grp_poster
 
-    # 2. Check if a Super Movie or Series has this poster in DB
+    # 2. Check cached Super Movies / Series in RAM first (0ms, no DB roundtrip)
     try:
-        from database.series_db import super_movies_col, series_col
-        m_doc = await super_movies_col.find_one({
-            "$or": [
-                {"movie.title": re.compile(rf"^{re.escape(title)}$", re.IGNORECASE)},
-                {"title": re.compile(rf"^{re.escape(title)}$", re.IGNORECASE)}
-            ]
-        })
-        if m_doc and m_doc.get("poster") and _is_valid_url(m_doc["poster"]):
-            _INLINE_POSTER_CACHE[cache_key] = m_doc["poster"]
-            return m_doc["poster"]
-
-        s_doc = await series_col.find_one({
-            "name": re.compile(rf"^{re.escape(title)}$", re.IGNORECASE)
-        })
-        if s_doc and s_doc.get("poster") and _is_valid_url(s_doc["poster"]):
-            _INLINE_POSTER_CACHE[cache_key] = s_doc["poster"]
-            return s_doc["poster"]
+        from database.series_db import get_cached_active_movies, get_cached_active_series
+        t_low = title.lower()
+        for m_doc in await get_cached_active_movies(ttl=60.0):
+            m_t = str(m_doc.get("title") or m_doc.get("name") or "").strip().lower()
+            if m_t == t_low and _is_valid_url(m_doc.get("poster")):
+                _INLINE_POSTER_CACHE[cache_key] = m_doc["poster"]
+                return m_doc["poster"]
+        for s_doc in await get_cached_active_series(ttl=60.0):
+            s_t = str(s_doc.get("name") or s_doc.get("title") or "").strip().lower()
+            if s_t == t_low and _is_valid_url(s_doc.get("poster")):
+                _INLINE_POSTER_CACHE[cache_key] = s_doc["poster"]
+                return s_doc["poster"]
     except Exception:
         pass
 
-    # 3. Fast IMDb / TMDB poster fetch
+    # 3. Fast IMDb / TMDB poster fetch (strict 1.3s cap)
     try:
         from utils import get_poster
         q = f"{title} {year_str}".strip() if year_str else title
-        imdb_res = await asyncio.wait_for(get_poster(q), timeout=2.5)
+        imdb_res = await asyncio.wait_for(get_poster(q), timeout=1.3)
         if (not imdb_res or not imdb_res.get("poster")) and year_str:
             try:
-                imdb_res = await asyncio.wait_for(get_poster(title), timeout=2.0)
+                imdb_res = await asyncio.wait_for(get_poster(title), timeout=1.0)
             except Exception:
                 pass
         if imdb_res and isinstance(imdb_res, dict) and imdb_res.get("poster") and _is_valid_url(imdb_res["poster"]):
