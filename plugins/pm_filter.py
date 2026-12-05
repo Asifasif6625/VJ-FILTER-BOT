@@ -245,7 +245,7 @@ async def pm_text(bot, message):
     user = message.from_user.first_name if message.from_user else "User"
     user_id = message.from_user.id if message.from_user else 0
 
-    if re.search(r"(?i)^(?:https?://|www\.|t\.me/|tt\d{5,12})", content.strip()):
+    if re.search(r"(?i)^(?:(?:https?://)?(?:www\.|m\.)?(?:imdb\.com|themoviedb\.org)/|tt\d{5,12}$)", content.strip()):
         logger.info(f"[PM SEARCH SKIP]\nreason=url_or_id\ntext={content}")
         return
     
@@ -4282,6 +4282,41 @@ async def _send_not_found_or_release_reply(client: Client, message: Message, sea
             await client.send_message(message.chat.id, msg_text, parse_mode=enums.ParseMode.HTML)
 
 
+async def _normal_search_with_fallbacks(chat_id, raw_text: str, cleaned_search: str):
+    """
+    Search Normal DB across file_name & caption with progressive fallbacks:
+    1) cleaned query
+    2) technical-suffix-stripped movie/series title (e.g. "Marco 1080p mkv" -> "Marco")
+    3) raw keyword tokens (preserving words like file, new, link, dubbed, URL parts)
+    4) exact raw string (for exact URLs/substrings in caption or file_name)
+    """
+    eff_q = cleaned_search
+    files, offset, total_results = await get_search_results(chat_id, eff_q.lower(), max_results=100, offset=0, filter=True)
+    if files:
+        return files, offset, total_results, eff_q
+
+    from utils import strip_search_technical_suffixes
+    base_q = strip_search_technical_suffixes(eff_q)
+    if base_q and base_q.lower() != eff_q.lower() and len(base_q) >= 2:
+        files, offset, total_results = await get_search_results(chat_id, base_q.lower(), max_results=100, offset=0, filter=True)
+        if files:
+            return files, offset, total_results, base_q
+
+    raw_s = str(raw_text or "").strip()
+    raw_kw = re.sub(r"[\s\.\_\-\:\+\/\\\[\]\(\)\{\}\#\@\*\?\=]+", " ", EMOJI_PATTERN.sub(" ", raw_s)).strip()
+    if raw_kw and raw_kw.lower() != eff_q.lower():
+        files, offset, total_results = await get_search_results(chat_id, raw_kw.lower(), max_results=100, offset=0, filter=True)
+        if files:
+            return files, offset, total_results, raw_kw
+
+    if raw_s and raw_s.lower() not in (eff_q.lower(), raw_kw.lower()):
+        files, offset, total_results = await get_search_results(chat_id, raw_s.lower(), max_results=100, offset=0, filter=True)
+        if files:
+            return files, offset, total_results, raw_s
+
+    return [], offset, total_results, eff_q
+
+
 async def auto_filter(client, name, msg, reply_msg=None, ai_search=True, spoll=False):
     if is_gdbot_client(client):
         logger.info(f"[AUTO_FILTER SKIP] Client is GDBOT (admin backend). Skipping search for '{name}'.")
@@ -4291,7 +4326,7 @@ async def auto_filter(client, name, msg, reply_msg=None, ai_search=True, spoll=F
     if not spoll:
         message = msg
         if message.text.startswith("/"): return  # ignore commands
-        if re.findall("((^\\/|^,|^!|^\\.).*)", message.text):
+        if re.match(r"^[/,!]", message.text.strip()):
             return
         if len(message.text) < 100:
             user_id = message.from_user.id if (hasattr(message, "from_user") and message.from_user) else (message.sender_chat.id if getattr(message, "sender_chat", None) else 0)
@@ -4328,14 +4363,7 @@ async def auto_filter(client, name, msg, reply_msg=None, ai_search=True, spoll=F
 
             # Execute Normal/Legacy Filter Search directly on Main Bot
             logger.info(f"[MAIN BOT NORMAL FILTER ROUTE] query='{search}' chat_id={message.chat.id}")
-            files, offset, total_results = await get_search_results(message.chat.id, search.lower(), max_results=100, offset=0, filter=True)
-            if not files:
-                from utils import strip_search_technical_suffixes
-                base_q = strip_search_technical_suffixes(search)
-                if base_q and base_q.lower() != search.lower() and len(base_q) >= 2:
-                    files, offset, total_results = await get_search_results(message.chat.id, base_q.lower(), max_results=100, offset=0, filter=True)
-                    if files:
-                        search = base_q
+            files, offset, total_results, search = await _normal_search_with_fallbacks(message.chat.id, name, search)
             if not files:
                 await _send_not_found_or_release_reply(client, message, search)
                 return
@@ -4395,7 +4423,16 @@ def build_normal_filter_groups(files: list[dict], query_text: str = "") -> list[
     identity_map = {}
 
     for f in files:
-        fname = f.get("file_name", "")
+        fname = str(f.get("file_name") or "").strip()
+        fcap_raw = str(f.get("caption") or "").strip()
+        if not fname and not fcap_raw:
+            continue
+        if (not fname or fname.lower() in {"file", "video", "video file", "document", "movie", "unknown"}) and fcap_raw:
+            cap_clean = re.sub(r"<[^>]+>", " ", fcap_raw)
+            cap_clean = re.sub(r"(?i)(?:https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+)", " ", cap_clean)
+            cap_lines = [ln.strip() for ln in cap_clean.splitlines() if ln.strip() and len(ln.strip()) >= 2]
+            if cap_lines:
+                fname = cap_lines[0]
         if not fname:
             continue
 
@@ -4480,10 +4517,13 @@ def build_normal_filter_groups(files: list[dict], query_text: str = "") -> list[
         norm_title = normalize_series_identity_title(cand_title)
 
         if cand_title:
-            if norm_query and (norm_title == norm_query or norm_query in norm_title):
+            if norm_query and norm_title == norm_query:
                 f_title = clean_query.title()
             else:
                 f_title = cand_title.title()
+        elif raw_clean:
+            f_title = re.sub(r"\s+", " ", re.sub(r"[\._\-]+", " ", raw_clean)).strip().title()
+            norm_title = normalize_series_identity_title(f_title)
         elif clean_query:
             f_title = clean_query.title()
             norm_title = norm_query
@@ -4629,9 +4669,12 @@ def build_normal_group_keyboard(groups: list[dict], page: int = 0, session_id: s
     rows = []
     for g in current_page_groups:
         gid = g.get("group_id", "")
+        lbl = str(g.get("button_label") or "📁 View Files").strip() or "📁 View Files"
+        if len(lbl) > 60:
+            lbl = lbl[:57] + "..."
         rows.append([
             InlineKeyboardButton(
-                text=g.get("button_label", "📁 View Files"),
+                text=lbl,
                 callback_data=f"norm_grp#{gid}#{session_id}#{page}"
             )
         ])
@@ -5122,14 +5165,28 @@ async def cb_normal_group_page(client: Client, query: CallbackQuery):
         q_cid, q_mid = extract_query_chat_msg(query)
         if q_cid and q_mid and (getattr(query.message, "ephemeral_message_id", None) or is_ephemeral_message(q_cid, q_mid)):
             recv_u = getattr(getattr(query.message, "receiver_user", None), "id", None) or clicked_user_id
-            await edit_ephemeral_group_message(
+            ok_ed = await edit_ephemeral_group_message(
                 client=client,
                 chat_id=q_cid,
                 message_id=q_mid,
                 receiver_user_id=recv_u,
                 reply_markup=markup
             )
-            schedule_ephemeral_message_delete(client, q_cid, q_mid, recv_u, delay=180)
+            if ok_ed:
+                schedule_ephemeral_message_delete(client, q_cid, q_mid, recv_u, delay=180)
+            else:
+                from utils import send_ephemeral_group_message
+                from info import DEFAULT_POSTER, PICS
+                fb_p = (random.choice(PICS) if (PICS and isinstance(PICS, list)) else DEFAULT_POSTER) or "https://files.catbox.moe/zck4ym.jpg"
+                cap_fb = f"<b><i>ᯤ Search quary: {html.escape(sess.get('query', ''))}\nᯤ Page: {target_page + 1}</i></b>"
+                new_ep = await send_ephemeral_group_message(
+                    client=client, chat_id=q_cid, receiver_user_id=recv_u,
+                    photo=fb_p, caption=cap_fb, text=cap_fb, reply_markup=markup,
+                    callback_query_id=query.id
+                )
+                if new_ep and getattr(new_ep, "id", None):
+                    schedule_ephemeral_message_delete(client, q_cid, new_ep.id, recv_u, delay=180)
+                    BUTTON_OWNERS[f"{q_cid}-{new_ep.id}"] = recv_u
         else:
             await query.message.edit_reply_markup(reply_markup=markup)
             schedule_filter_message_delete(client, query.message.chat.id, query.message.id, delay=1200)
@@ -5398,7 +5455,7 @@ async def cb_normal_group_select(client: Client, query: CallbackQuery):
             chat_id, msg_id = extract_query_chat_msg(query)
             if chat_id and msg_id and (getattr(query.message, "ephemeral_message_id", None) or is_ephemeral_message(chat_id, msg_id)):
                 recv_u = getattr(getattr(query.message, "receiver_user", None), "id", None) or clicked_user_id
-                await edit_ephemeral_group_message(
+                ok_ed = await edit_ephemeral_group_message(
                     client=client,
                     chat_id=chat_id,
                     message_id=msg_id,
@@ -5407,10 +5464,22 @@ async def cb_normal_group_select(client: Client, query: CallbackQuery):
                     caption=details_caption,
                     reply_markup=markup
                 )
-                schedule_ephemeral_message_delete(client, chat_id, msg_id, recv_u, delay=180)
-                BUTTON_OWNERS[f"{chat_id}-{msg_id}"] = recv_u
-                await query.answer()
-                return
+                if ok_ed:
+                    schedule_ephemeral_message_delete(client, chat_id, msg_id, recv_u, delay=180)
+                    BUTTON_OWNERS[f"{chat_id}-{msg_id}"] = recv_u
+                    await query.answer()
+                    return
+                from utils import send_ephemeral_group_message
+                new_ep = await send_ephemeral_group_message(
+                    client=client, chat_id=chat_id, receiver_user_id=recv_u,
+                    photo=target_poster, caption=details_caption, text=details_caption,
+                    reply_markup=markup, callback_query_id=query.id
+                )
+                if new_ep and getattr(new_ep, "id", None):
+                    schedule_ephemeral_message_delete(client, chat_id, new_ep.id, recv_u, delay=180)
+                    BUTTON_OWNERS[f"{chat_id}-{new_ep.id}"] = recv_u
+                    await query.answer()
+                    return
             chat_id = query.message.chat.id
             if target_poster:
                 if getattr(query.message, "photo", None) or getattr(query.message, "caption", None):
@@ -5559,7 +5628,7 @@ async def cb_normal_group_back(client: Client, query: CallbackQuery):
             chat_id, msg_id = extract_query_chat_msg(query)
             if chat_id and msg_id and (getattr(query.message, "ephemeral_message_id", None) or is_ephemeral_message(chat_id, msg_id)):
                 recv_u = getattr(getattr(query.message, "receiver_user", None), "id", None) or clicked_user_id
-                await edit_ephemeral_group_message(
+                ok_ed = await edit_ephemeral_group_message(
                     client=client,
                     chat_id=chat_id,
                     message_id=msg_id,
@@ -5568,10 +5637,22 @@ async def cb_normal_group_back(client: Client, query: CallbackQuery):
                     caption=caption_text,
                     reply_markup=markup
                 )
-                schedule_ephemeral_message_delete(client, chat_id, msg_id, recv_u, delay=180)
-                BUTTON_OWNERS[f"{chat_id}-{msg_id}"] = recv_u
-                await query.answer()
-                return
+                if ok_ed:
+                    schedule_ephemeral_message_delete(client, chat_id, msg_id, recv_u, delay=180)
+                    BUTTON_OWNERS[f"{chat_id}-{msg_id}"] = recv_u
+                    await query.answer()
+                    return
+                from utils import send_ephemeral_group_message
+                new_ep = await send_ephemeral_group_message(
+                    client=client, chat_id=chat_id, receiver_user_id=recv_u,
+                    photo=[thumb, fallback_poster], caption=caption_text, text=caption_text,
+                    reply_markup=markup, callback_query_id=query.id
+                )
+                if new_ep and getattr(new_ep, "id", None):
+                    schedule_ephemeral_message_delete(client, chat_id, new_ep.id, recv_u, delay=180)
+                    BUTTON_OWNERS[f"{chat_id}-{new_ep.id}"] = recv_u
+                    await query.answer()
+                    return
             chat_id = query.message.chat.id
             if getattr(query.message, "photo", None) or getattr(query.message, "caption", None):
                 if thumb:
@@ -7633,7 +7714,7 @@ async def child_broadcast_group(client: Client, message: Message):
 def clean_child_search_query(text: str) -> str:
     name = str(text or "").strip()
     search = EMOJI_PATTERN.sub(" ", name)
-    search = re.sub(r"[\.\_\-\:\+\/\\\[\]\(\)\{\}\#\@\*]+", " ", search)
+    search = re.sub(r"[\.\_\-\:\+\/\\\[\]\(\)\{\}\#\@\*\?\=]+", " ", search)
     search = re.sub(r"(?i)\b(pl(i|e)*?(s|z+|ease|se|ese|(e+)s(e)?)|((send|snd|giv(e)?|gib)(\sme)?)|movie(s)?|new|latest|bro|bruh|broh|helo|that|find|dubbed|link|venum|iruka|pannunga|pannungga|anuppunga|anupunga|anuppungga|anupungga|film|undo|kitti|kitty|tharu|kittumo|kittum|movie|any(one)|with\ssubtitle(s)?|upload|full|print|file)\b", " ", search)
     search = re.sub(r"\s+", " ", search).strip()
     return search if search else name
@@ -7669,14 +7750,7 @@ async def child_filter_message_handler(client: Client, message: Message):
     # 2. Normal / Legacy Filter Search in Mongo DB
     child_u = getattr(getattr(client, "me", None), "username", None) or getattr(temp, "CHILD_U_NAME", "ChildBot")
     logger.info(f"[CHILD BOT NORMAL SEARCH] bot=@{child_u} query='{search}' chat_id={message.chat.id} is_group={is_group}")
-    files, offset, total_results = await get_search_results(message.chat.id, search.lower(), max_results=100, offset=0, filter=True)
-    if not files:
-        from utils import strip_search_technical_suffixes
-        base_q = strip_search_technical_suffixes(search)
-        if base_q and base_q.lower() != search.lower() and len(base_q) >= 2:
-            files, offset, total_results = await get_search_results(message.chat.id, base_q.lower(), max_results=100, offset=0, filter=True)
-            if files:
-                search = base_q
+    files, offset, total_results, search = await _normal_search_with_fallbacks(message.chat.id, message.text, search)
     logger.info(f"[CHILD BOT DB RESULTS] bot=@{child_u} query='{search}' total_results={total_results} returned={len(files) if files else 0}")
 
     if not files:
