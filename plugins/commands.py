@@ -2534,3 +2534,71 @@ async def send_movie_files_to_user(client, user_id, files, query=None, movie_tit
     return len(sent_messages)
 
 
+ADMIN_ALL_COMMANDS_TEXT = """<b>👑 <u>ALL ADMIN COMMANDS</u></b>
+
+<b>🎬 Super Filters (Movies &amp; Series)</b>
+• /series — Open Super Filter wizard &amp; panel
+• /viewseries (<code>/view_series</code>, <code>/serieslist</code>) — Manage Super Series filters
+• /viewmovies (<code>/view_movies</code>, <code>/movieslist</code>) — Manage Super Movie filters
+• /edt (<code>/edit</code>, <code>/quick_edit</code>) — Quick edit Movie / Series filter
+• /ed_series — Edit Series details &amp; settings
+• /add_sub (<code>/addsub</code>) — Add subtitles to Super Movie
+• /sbatch (<code>/slink</code>) — Batch link files to Super Filters
+• /sync_movies (<code>/resync_movies</code>) — Sync Super Movies with DB
+• /sync_series (<code>/resync_series</code>) — Sync Super Series with DB
+• /sync_filters (<code>/resync_filters</code>, <code>/sync_all</code>) — Sync all Super Filters
+• /thumpseries | /delthumbseries — Set / remove search poster thumbnail
+• /cancel — Cancel active wizard or scan
+
+<b>📢 Announcements, Distribution &amp; Emojis</b>
+• /ano (<code>/announce</code>, <code>/anomov</code>, <code>/anoser</code>) — Manual Normal Filter announcement
+• /add_ano (<code>/set_ano</code>) | /del_ano | /get_ano — Set, remove, or view announcement channel
+• /dis (<code>/setdis</code>, <code>/distribution</code>) | /deldis — Set or remove Distribution channel (5m auto-delete)
+• /emojiset_l | /emojiset_s | /emojiset_q — Set custom button emojis (Lang / Season / Quality)
+• /get_emoji | /del_emoji — View or reset custom button emojis
+
+<b>🤖 Delivery Bots &amp; Bot Power</b>
+• /mybot (<code>/deliverybot</code>) | /addbot — Manage or add Delivery Bots
+• /botoff | /boton | /botstatus — Turn Delivery Bot OFF / ON &amp; check status
+
+<b>🗄 Database, Indexing &amp; Filters</b>
+• /index | /yindex &lt;year&gt; | /setskip &lt;n&gt; — Index channel files (full or by year)
+• /remap_files (<code>/migrate_token</code>) — Remap file IDs to active Delivery Bot
+• /channel — List connected DB channels
+• /delete | /deletefiles &lt;kw&gt; | /delfiles — Delete single, keyword-matched, or bulk DB files
+• /gfilter | /gfilters | /delg | /delallg — Manage Global Filters
+• /filter | /filters | /del | /delall — Manage Group Manual Filters
+• /connect | /disconnect | /connections — Connect PM to group
+• /link | /plink | /batch | /pbatch — Create file store / batch links
+• /settings | /set_template — Group settings &amp; IMDb template
+• /shortlink | /setshortlinkon | /setshortlinkoff | /shortlink_info — Group shortlink config
+• /set_tutorial | /remove_tutorial | /fsub | /nofsub — Tutorial link &amp; Group FSub
+
+<b>👥 Users, Broadcast &amp; System</b>
+• /broadcast | /grp_broadcast | /send &lt;id&gt; — Broadcast to PM/groups or message a user
+• /users | /chats | /invite — View user/chat lists or get chat invite
+• /ban | /unban | /disable | /enable | /leave — Ban users or disable/leave chats
+• /add_premium | /remove_premium — Grant or revoke premium access
+• /totalrequests | /purgerequests — View or purge pending Join Requests
+• /logs | /stats | /restart | /all — Logs, DB stats, restart bot, this menu"""
+
+
+@Client.on_message(filters.command("all") & filters.incoming, group=-10)
+async def cmd_all_admin_commands(client: Client, message: Message):
+    """Admin-only command that replies with the full list of bot admin commands as text."""
+    uid = message.from_user.id if message.from_user else (message.sender_chat.id if message.sender_chat else 0)
+    admin_ids = {int(a) for a in ADMINS if str(a).lstrip("-").isdigit()}
+    if uid not in admin_ids and uid not in ADMINS:
+        if message.chat and message.chat.type == enums.ChatType.PRIVATE:
+            return await message.reply_text(
+                "❌ <b>Admin Only!</b>\nYou are not authorized to use this command.",
+                parse_mode=enums.ParseMode.HTML
+            )
+        return
+
+    return await message.reply_text(
+        ADMIN_ALL_COMMANDS_TEXT,
+        parse_mode=enums.ParseMode.HTML,
+        disable_web_page_preview=True
+    )
+

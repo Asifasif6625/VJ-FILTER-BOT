@@ -7823,8 +7823,9 @@ def register_normal_filter_handlers(child_bot: Client) -> int:
     )
 
     # 1. Commands
-    from plugins.commands import cmd_set_distribution, cmd_del_distribution
+    from plugins.commands import cmd_set_distribution, cmd_del_distribution, cmd_all_admin_commands
     child_bot.add_handler(MessageHandler(child_start_handler, filters.command("start") & filters.incoming), group=0)
+    child_bot.add_handler(MessageHandler(cmd_all_admin_commands, filters.command("all") & filters.incoming), group=0)
     child_bot.add_handler(MessageHandler(child_about_handler, filters.command("about") & filters.incoming), group=0)
     child_bot.add_handler(MessageHandler(child_help_handler, filters.command("help") & filters.incoming), group=0)
     child_bot.add_handler(MessageHandler(child_pm_broadcast, filters.command("broadcast") & filters.user(ADMINS)), group=0)
@@ -7841,7 +7842,7 @@ def register_normal_filter_handlers(child_bot: Client) -> int:
     child_bot.add_handler(
         MessageHandler(
             child_filter_message_handler,
-            filters.text & filters.incoming & ~filters.command(["start", "about", "help", "broadcast", "grp_broadcast", "edt", "edit", "quick_edit", "ano", "announce", "anomov", "anoser", "add_ano", "set_ano", "del_ano", "rem_ano", "get_ano", "ano_channel", "dis", "deldis", "setdis", "deldistribution"]) & ~filters.regex(r"(?i)(🛑|🔴|stop\s*files|^stop$)")
+            filters.text & filters.incoming & ~filters.command(["all", "start", "about", "help", "broadcast", "grp_broadcast", "edt", "edit", "quick_edit", "ano", "announce", "anomov", "anoser", "add_ano", "set_ano", "del_ano", "rem_ano", "get_ano", "ano_channel", "dis", "deldis", "setdis", "deldistribution"]) & ~filters.regex(r"(?i)(🛑|🔴|stop\s*files|^stop$)")
         ),
         group=0
     )
