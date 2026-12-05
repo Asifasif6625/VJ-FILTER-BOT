@@ -3,7 +3,7 @@
 # Ask Doubt on telegram @KingVJ01
 
 import os, logging, string, asyncio, time, re, ast, random, math, pytz, pyrogram, html
-from datetime import datetime, timedelta, date, time
+from datetime import datetime, timedelta, date
 from Script import script
 from info import *
 from pyrogram.types import (
@@ -191,7 +191,6 @@ async def give_filter(client, message):
             
         manual = await manual_filters(client, message)
         if manual == False:
-            settings = await get_settings(message.chat.id)
             # ── English-only guard ──
             if not is_english_only(message.text):
                 reason_btn = InlineKeyboardMarkup([[InlineKeyboardButton("Reason 🔴", callback_data="english_only_reason")]])
@@ -4642,16 +4641,13 @@ def build_normal_filter_groups(files: list[dict], query_text: str = "") -> list[
         deduped_groups[lbl_key] = g
 
     final_groups = list(deduped_groups.values())
+    if not hasattr(temp, "NORMAL_FILTER_GROUPS"):
+        temp.NORMAL_FILTER_GROUPS = {}
+    if len(temp.NORMAL_FILTER_GROUPS) > 3000:
+        temp.NORMAL_FILTER_GROUPS.clear()
     for g in final_groups:
         gid = g["group_id"]
-        if not hasattr(temp, "NORMAL_FILTER_GROUPS"):
-            temp.NORMAL_FILTER_GROUPS = {}
         temp.NORMAL_FILTER_GROUPS[gid] = g
-        try:
-            from database.series_db import save_temp_request
-            asyncio.create_task(save_temp_request(gid, g))
-        except Exception:
-            pass
 
     return final_groups
 
@@ -4764,16 +4760,17 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
         "user_id": real_user_id
     }
 
-    for g in groups:
+    for idx_g, g in enumerate(groups):
         g["user_id"] = real_user_id
         gid = g.get("group_id")
         if gid:
             temp.NORMAL_FILTER_GROUPS[gid] = g
-            try:
-                from database.series_db import save_temp_request
-                asyncio.create_task(save_temp_request(gid, g))
-            except Exception:
-                pass
+            if idx_g < 10:
+                try:
+                    from database.series_db import save_temp_request
+                    asyncio.create_task(save_temp_request(gid, g))
+                except Exception:
+                    pass
 
     logger.info(f"[CHILD BOT RENDER GROUPS] bot=@{bot_username} query='{query_text}' total_groups={len(groups)} page={page} session_id={session_id}")
     markup = build_normal_group_keyboard(groups=groups, page=page, session_id=session_id, bot_username=bot_username)
@@ -4956,7 +4953,7 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
     if (not thumb or "mp2y81.jpg" in str(thumb)) and groups:
         try:
             from plugins.inline import resolve_normal_group_poster
-            p_res = await asyncio.wait_for(resolve_normal_group_poster(groups[0]), timeout=3.5)
+            p_res = await asyncio.wait_for(resolve_normal_group_poster(groups[0]), timeout=1.2)
             if p_res and str(p_res).startswith("http") and "mp2y81.jpg" not in str(p_res):
                 thumb = str(p_res).strip()
         except Exception:
@@ -5195,8 +5192,11 @@ async def cb_normal_group_page(client: Client, query: CallbackQuery):
     await query.answer()
 
 
+_NORMAL_DETAILS_META_CACHE: dict[str, tuple[float, tuple[str, str, str, str | None]]] = {}
+
+
 async def format_normal_filter_details_card(group_data: dict, requester_name: str = None) -> tuple:
-    """Formats the IMDb / metadata details card for Normal Filter."""
+    """Formats the IMDb / metadata details card for Normal Filter (with 6h metadata cache & fast 1.5s cap)."""
     title = group_data.get("title", "Files")
     year = group_data.get("year", "N/A")
     year_str = str(year).strip() if year and str(year).upper() != "N/A" else "N/A"
@@ -5206,35 +5206,44 @@ async def format_normal_filter_details_card(group_data: dict, requester_name: st
     rating_str = "N/A"
     poster_url = None
 
-    try:
-        from utils import get_poster
-        search_query_imdb = f"{title} {year_str}" if year_str != "N/A" else title
-        imdb_data = await asyncio.wait_for(get_poster(search_query_imdb), timeout=5.0)
-        if (not imdb_data or not imdb_data.get("poster")) and year_str != "N/A":
-            try:
-                imdb_data = await asyncio.wait_for(get_poster(title), timeout=3.0)
-            except Exception:
-                pass
-        if imdb_data and isinstance(imdb_data, dict):
-            poster_url = imdb_data.get("poster")
-            raw_langs = imdb_data.get("languages")
-            if isinstance(raw_langs, list) and raw_langs:
-                lang_str = ", ".join(str(l).strip() for l in raw_langs if l)
-            elif isinstance(raw_langs, str) and raw_langs.strip() and raw_langs.upper() != "NONE":
-                lang_str = raw_langs.strip()
+    meta_key = f"{str(title).lower()}||{year_str}"
+    now_ts = time.time()
+    cached_meta = _NORMAL_DETAILS_META_CACHE.get(meta_key)
+    if cached_meta and (now_ts - cached_meta[0]) < 21600:
+        lang_str, rel_date_str, rating_str, poster_url = cached_meta[1]
+    else:
+        try:
+            from utils import get_poster
+            search_query_imdb = f"{title} {year_str}" if year_str != "N/A" else title
+            imdb_data = await asyncio.wait_for(get_poster(search_query_imdb), timeout=1.5)
+            if (not imdb_data or not imdb_data.get("poster")) and year_str != "N/A":
+                try:
+                    imdb_data = await asyncio.wait_for(get_poster(title), timeout=1.0)
+                except Exception:
+                    pass
+            if imdb_data and isinstance(imdb_data, dict):
+                poster_url = imdb_data.get("poster")
+                raw_langs = imdb_data.get("languages")
+                if isinstance(raw_langs, list) and raw_langs:
+                    lang_str = ", ".join(str(l).strip() for l in raw_langs if l)
+                elif isinstance(raw_langs, str) and raw_langs.strip() and raw_langs.upper() != "NONE":
+                    lang_str = raw_langs.strip()
 
-            raw_rel = imdb_data.get("release_date") or imdb_data.get("year")
-            if raw_rel and str(raw_rel).strip() and str(raw_rel).upper() != "NONE":
-                rel_date_str = str(raw_rel).strip()
+                raw_rel = imdb_data.get("release_date") or imdb_data.get("year")
+                if raw_rel and str(raw_rel).strip() and str(raw_rel).upper() != "NONE":
+                    rel_date_str = str(raw_rel).strip()
 
-            raw_rating = imdb_data.get("rating")
-            raw_votes = imdb_data.get("votes")
-            if raw_rating and str(raw_rating).strip() and str(raw_rating).upper() != "NONE":
-                rating_val = str(raw_rating).strip()
-                votes_val = str(raw_votes).strip() if raw_votes and str(raw_votes).upper() != "NONE" else "0"
-                rating_str = f"{rating_val}/10 ({votes_val} votes)"
-    except Exception as e:
-        logger.debug(f"[NORMAL DETAILS METADATA FETCH ERROR] {e}")
+                raw_rating = imdb_data.get("rating")
+                raw_votes = imdb_data.get("votes")
+                if raw_rating and str(raw_rating).strip() and str(raw_rating).upper() != "NONE":
+                    rating_val = str(raw_rating).strip()
+                    votes_val = str(raw_votes).strip() if raw_votes and str(raw_votes).upper() != "NONE" else "0"
+                    rating_str = f"{rating_val}/10 ({votes_val} votes)"
+        except Exception as e:
+            logger.debug(f"[NORMAL DETAILS METADATA FETCH ERROR] {e}")
+        if len(_NORMAL_DETAILS_META_CACHE) > 2000:
+            _NORMAL_DETAILS_META_CACHE.clear()
+        _NORMAL_DETAILS_META_CACHE[meta_key] = (now_ts, (lang_str, rel_date_str, rating_str, poster_url))
 
     if not poster_url and group_data.get("poster"):
         poster_url = group_data.get("poster")
@@ -5613,7 +5622,7 @@ async def cb_normal_group_back(client: Client, query: CallbackQuery):
     if (not thumb or "mp2y81.jpg" in str(thumb)) and groups:
         try:
             from plugins.inline import resolve_normal_group_poster
-            p_res = await asyncio.wait_for(resolve_normal_group_poster(groups[0]), timeout=3.5)
+            p_res = await asyncio.wait_for(resolve_normal_group_poster(groups[0]), timeout=1.2)
             if p_res and str(p_res).startswith("http") and "mp2y81.jpg" not in str(p_res):
                 thumb = str(p_res).strip()
         except Exception:

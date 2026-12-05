@@ -9793,7 +9793,7 @@ async def render_super_movie_direct(client: Client, message: Message, movie: dic
 
     if not posters_to_try:
         try:
-            m_info = await get_poster(title)
+            m_info = await asyncio.wait_for(get_poster(title), timeout=1.5)
             if m_info and m_info.get("poster") and str(m_info["poster"]).upper() != "N/A":
                 dyn_p = str(m_info["poster"]).strip()
                 posters_to_try.append(dyn_p)
@@ -9924,7 +9924,7 @@ async def render_series_direct(client: Client, message: Message, series_doc: dic
 
     if not posters_to_try:
         try:
-            s_info = await get_poster(name)
+            s_info = await asyncio.wait_for(get_poster(name), timeout=1.5)
             if s_info and s_info.get("poster") and str(s_info["poster"]).upper() != "N/A":
                 dyn_p = str(s_info["poster"]).strip()
                 posters_to_try.append(dyn_p)
