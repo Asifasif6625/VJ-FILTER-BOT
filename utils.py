@@ -4099,6 +4099,33 @@ async def lookup_movie_release_info(query: str) -> dict | None:
     return result
 
 
+def strip_search_technical_suffixes(text: str) -> str:
+    """
+    Remove trailing/standalone format, quality, codec, and audio/language tokens
+    (e.g. mkv, mp4, 1080p, 720p, hdrip, web-dl, x264, hevc, malayalam) from a user
+    search query. Returns '' if the query contains ONLY technical tags.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    tech_rx = re.compile(
+        r"\b(?:"
+        r"mkv|mp4|avi|mov|wmv|flv|webm|m4v|ts|3gp|"
+        r"2160p|1440p|1080p|720p|480p|360p|240p|4k|8k|uhd|fhd|"
+        r"hdrip|web[\s\-]?dl|webdl|web[\s\-]?rip|webrip|bluray|blu[\s\-]?ray|bdrip|brrip|"
+        r"dvdrip|dvdscr|predvd|camrip|hdcam|hdtv|"
+        r"hevc|x264|x265|h264|h265|10bit|aac|ddp|atmos|eac3|ac3|"
+        r"esub|esubs|msub|msubs|dual[\s\-]?audio|multi[\s\-]?audio|"
+        r"malayalam|tamil|hindi|telugu|kannada|english|bengali|marathi|punjabi|korean|japanese"
+        r")\b",
+        re.I
+    )
+    cleaned = tech_rx.sub(" ", raw)
+    cleaned = re.sub(r"[\.\_\-\+\(\)\[\]\{\}]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def extract_release_title_from_filename(file_name: str, caption: str = "") -> dict | None:
     """
     Extract a clean base movie/series title, optional year, and is_series flag
