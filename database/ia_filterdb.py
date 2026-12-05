@@ -241,9 +241,11 @@ _SEARCH_CACHE_TTL = 60  # seconds
 def _sync_search_worker(query: str, offset: int, max_results: int):
     clean_query = query.strip()
 
-    def _compile_word_regex(word: str):
+    def _compile_word_regex(word: str, substring: bool = False):
         esc = re.escape(word)
-        if len(word) <= 1:
+        if substring or len(word) >= 3 and re.search(r"[^a-zA-Z0-9]", word):
+            pat = esc
+        elif len(word) <= 1:
             pat = r'(?:\b|[\.\+\-_])' + esc + r'(?:\b|[\.\+\-_])'
         else:
             pat = r'(?:\b|[\.\+\-_]|(?<=\d))' + esc + r'(?:\b|[\.\+\-_])'
@@ -252,42 +254,80 @@ def _sync_search_worker(query: str, offset: int, max_results: int):
         except Exception:
             return re.compile(esc, flags=re.IGNORECASE)
 
-    def _build_criteria(q_str: str):
+    def _build_criteria(q_str: str, substring: bool = False):
         if not q_str:
             dot_reg = re.compile('.')
-            return {'$or': [{'file_name': dot_reg}, {'caption': dot_reg}]} if USE_CAPTION_FILTER else {'file_name': dot_reg}
+            return {'$or': [{'file_name': dot_reg}, {'caption': dot_reg}]}
         words = [w for w in q_str.split() if w]
         if not words:
             dot_reg = re.compile('.')
-            return {'file_name': dot_reg}
+            return {'$or': [{'file_name': dot_reg}, {'caption': dot_reg}]}
         clauses = []
         for w in words:
-            w_reg = _compile_word_regex(w)
-            if USE_CAPTION_FILTER:
-                clauses.append({'$or': [{'file_name': w_reg}, {'caption': w_reg}]})
-            else:
-                clauses.append({'file_name': w_reg})
+            w_reg = _compile_word_regex(w, substring=substring)
+            clauses.append({'$or': [{'file_name': w_reg}, {'caption': w_reg}]})
         return clauses[0] if len(clauses) == 1 else {'$and': clauses}
 
-    filter_criteria = _build_criteria(clean_query)
     projection = {
         "_id": 1, "file_id": 1, "file_name": 1, "file_size": 1,
         "caption": 1, "chat_id": 1, "message_id": 1, "bot_file_map": 1, "file_type": 1
     }
 
-    files = []
-    if MULTIPLE_DATABASE:
-        cursor1 = col.find(filter_criteria, projection).sort('$natural', -1).skip(offset).limit(max_results)
-        for f in cursor1:
-            files.append(f)
-        if len(files) < max_results:
-            cursor2 = sec_col.find(filter_criteria, projection).sort('$natural', -1).skip(offset).limit(max_results - len(files))
-            for f in cursor2:
-                files.append(f)
-    else:
-        cursor = col.find(filter_criteria, projection).sort('$natural', -1).skip(offset).limit(max_results)
-        for f in cursor:
-            files.append(f)
+    def _run_find(criteria, existing=None, seen_fids=None):
+        out = list(existing) if existing else []
+        seen = set(seen_fids) if seen_fids else {f.get("file_id") or f.get("_id") for f in out}
+        need = max_results - len(out)
+        if need <= 0:
+            return out, seen
+        skip_n = offset if not out else 0
+        if MULTIPLE_DATABASE:
+            for f in col.find(criteria, projection).sort('$natural', -1).skip(skip_n).limit(need):
+                fid = f.get("file_id") or f.get("_id")
+                if fid not in seen:
+                    seen.add(fid)
+                    out.append(f)
+            if len(out) < max_results:
+                for f in sec_col.find(criteria, projection).sort('$natural', -1).skip(skip_n).limit(max_results - len(out)):
+                    fid = f.get("file_id") or f.get("_id")
+                    if fid not in seen:
+                        seen.add(fid)
+                        out.append(f)
+        else:
+            for f in col.find(criteria, projection).sort('$natural', -1).skip(skip_n).limit(need):
+                fid = f.get("file_id") or f.get("_id")
+                if fid not in seen:
+                    seen.add(fid)
+                    out.append(f)
+        return out, seen
+
+    filter_criteria = _build_criteria(clean_query, substring=False)
+    files, seen_fids = _run_find(filter_criteria)
+
+    # Substring fallback/top-up across BOTH file_name and caption when fewer than max_results matched
+    # (finds e.g. getme in getme_filename, mkv in MovieMkv, 1080pHEVC, URLs)
+    if clean_query and len(files) < max_results and all(len(w) >= 3 for w in clean_query.split()):
+        sub_criteria = _build_criteria(clean_query, substring=True)
+        files, seen_fids = _run_find(sub_criteria, existing=files, seen_fids=seen_fids)
+        if files and not len(files) < max_results:
+            filter_criteria = sub_criteria
+    elif not files and clean_query:
+        sub_criteria = _build_criteria(clean_query, substring=True)
+        files, seen_fids = _run_find(sub_criteria)
+        if files:
+            filter_criteria = sub_criteria
+
+    # Punctuation / URL / symbol split fallback (e.g. t.me/username?start=getme_filename or Butcher's)
+    if not files and clean_query and re.search(r"['’\-:\./\?=&_]", clean_query):
+        alt_query = re.sub(r"['’\-:\./\?=&_]+", " ", clean_query).strip()
+        alt_words = [w for w in alt_query.split() if len(w) > 1]
+        if alt_words:
+            try:
+                alt_filter = _build_criteria(" ".join(alt_words), substring=True)
+                files, seen_fids = _run_find(alt_filter)
+                if files:
+                    filter_criteria = alt_filter
+            except Exception:
+                pass
 
     # Fast total estimation: avoid full-collection unindexed regex count_documents when max_results >= 50
     if len(files) < max_results:
@@ -301,36 +341,6 @@ def _sync_search_worker(query: str, offset: int, max_results: int):
                 total_results += sec_col.count_documents(filter_criteria)
         except Exception:
             total_results = offset + len(files) + 1
-
-    # Fallback search if no results and query contains punctuation or apostrophe (e.g. Butcher's vs Butchers)
-    if not files and clean_query and any(c in clean_query for c in ("'", "’", "-", ":", ".")):
-        alt_query = re.sub(r"['’\-:\.]+", " ", clean_query).strip()
-        alt_words = [w for w in alt_query.split() if len(w) > 1]
-        if alt_words:
-            try:
-                alt_filter = _build_criteria(" ".join(alt_words))
-                if MULTIPLE_DATABASE:
-                    alt_cur1 = col.find(alt_filter, projection).sort('$natural', -1).skip(offset).limit(max_results)
-                    for f in alt_cur1:
-                        files.append(f)
-                    if len(files) < max_results:
-                        alt_cur2 = sec_col.find(alt_filter, projection).sort('$natural', -1).skip(offset).limit(max_results - len(files))
-                        for f in alt_cur2:
-                            files.append(f)
-                else:
-                    alt_cur = col.find(alt_filter, projection).sort('$natural', -1).skip(offset).limit(max_results)
-                    for f in alt_cur:
-                        files.append(f)
-                if len(files) < max_results:
-                    total_results = offset + len(files)
-                elif max_results >= 50:
-                    total_results = offset + len(files) + 1
-                else:
-                    total_results = col.count_documents(alt_filter)
-                    if MULTIPLE_DATABASE:
-                        total_results += sec_col.count_documents(alt_filter)
-            except Exception:
-                pass
 
     next_offset = "" if (offset + len(files)) >= total_results or (offset + max_results) >= total_results else (offset + max_results)
     return files, next_offset, total_results
