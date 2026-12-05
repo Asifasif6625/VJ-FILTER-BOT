@@ -4146,6 +4146,108 @@ async def cb_handler(client: Client, query: CallbackQuery):
             await query.message.edit_reply_markup(reply_markup)
     await query.answer(MSG_ALRT)
 
+async def _send_not_found_or_release_reply(client: Client, message: Message, search: str):
+    """
+    When a requested movie/series is not found in DB, check DuckDuckGo for release/OTT
+    status & dates before falling back to the standard 'not found' message.
+    """
+    uid = message.from_user.id if (message and message.from_user) else 0
+    u_name = html.escape(message.from_user.first_name if (message and message.from_user) else "User")
+    user_mention = f"<a href='tg://user?id={uid}'>{u_name}</a>" if uid else u_name
+    is_group = bool(message and message.chat and message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP])
+
+    rel_info = None
+    try:
+        from utils import lookup_movie_release_info
+        rel_info = await asyncio.wait_for(lookup_movie_release_info(search), timeout=6.0)
+    except Exception as ex:
+        logger.debug(f"[RELEASE LOOKUP SKIPPED] query={search} err={ex}")
+
+    if rel_info and rel_info.get("status"):
+        st = rel_info["status"]
+        title_esc = html.escape(str(rel_info.get("title") or search))
+        t_date = html.escape(str(rel_info.get("theatrical_date") or ""))
+        o_date = html.escape(str(rel_info.get("ott_date") or ""))
+        o_plat = html.escape(str(rel_info.get("ott_platform") or ""))
+
+        if st == "not_released":
+            lines = [
+                f"Hey {user_mention}, ⏳ <b>{title_esc} — Not Yet Released!</b>\n",
+                "🎬 <b>Status:</b> ഈ സിനിമ ഇതുവരെ തിയേറ്ററുകളിൽ റിലീസ് ചെയ്തിട്ടില്ല <i>(Not yet released)</i>.",
+            ]
+            if t_date:
+                lines.append(f"📅 <b>Expected Release Date:</b> <code>{t_date}</code>")
+            if o_plat or o_date:
+                ott_bits = " • ".join(x for x in [o_plat, o_date] if x)
+                lines.append(f"📺 <b>OTT Info:</b> <code>{ott_bits}</code>")
+            else:
+                lines.append("📺 <b>OTT Status:</b> തിയേറ്റർ റിലീസിന് ശേഷമേ OTT-ൽ ലഭ്യമാകൂ.")
+            lines.append("\n<i>📌 റിലീസ് ആയതിന് ശേഷം വീണ്ടും സെർച്ച് ചെയ്യുക!</i>")
+            msg_text = "\n".join(lines)
+        elif st == "ott_upcoming":
+            lines = [f"Hey {user_mention}, ⏳ <b>{title_esc} — OTT Release Awaited</b>\n"]
+            if t_date:
+                lines.append(f"🎬 <b>Theatre Release:</b> <code>{t_date}</code>")
+            if o_date and o_plat:
+                lines.append(f"📺 <b>OTT Release Date:</b> <code>{o_date}</code> ({o_plat})")
+            elif o_date:
+                lines.append(f"📺 <b>OTT Release Date:</b> <code>{o_date}</code>")
+            elif o_plat:
+                lines.append(f"📺 <b>OTT Platform:</b> <code>{o_plat}</code> <i>(റിലീസ് തീയതി ഉടൻ പ്രതീക്ഷിക്കുന്നു)</i>")
+            else:
+                lines.append("📺 <b>OTT Status:</b> OTT റിലീസ് തീയതി ഇതുവരെ പ്രഖ്യാപിച്ചിട്ടില്ല <i>(Not yet released on OTT)</i>.")
+            lines.append("\n<i>⏳ OTT / HD പ്രിന്റ് ലഭ്യമാകുമ്പോൾ ഉടൻ ബോട്ട് അപ്‌ലോഡ് ചെയ്യുന്നതാണ്!</i>")
+            msg_text = "\n".join(lines)
+        elif st == "theatrical_only":
+            lines = [
+                f"Hey {user_mention}, 🎬 <b>{title_esc} — Theatre Release Only</b>\n",
+                f"🎭 <b>Theatre Release:</b> <code>{t_date}</code>",
+                "📺 <b>OTT Status:</b> OTT റിലീസ് ഇതുവരെ ആയിട്ടില്ല <i>(Not yet released on OTT)</i>.",
+                "\n<i>⏳ OTT / HD പ്രിന്റ് ലഭ്യമാകുമ്പോൾ ഉടൻ ബോട്ട് അപ്‌ലോഡ് ചെയ്യുന്നതാണ്!</i>"
+            ]
+            msg_text = "\n".join(lines)
+        else:  # ott_released
+            lines = [f"Hey {user_mention}, 📺 <b>{title_esc} — Not Found in Database</b>\n"]
+            if t_date:
+                lines.append(f"🎬 <b>Theatre Release:</b> <code>{t_date}</code>")
+            if o_plat or o_date:
+                ott_bits = " • ".join(x for x in [o_plat, o_date] if x)
+                lines.append(f"📺 <b>OTT Release:</b> <code>{ott_bits}</code>")
+            lines.append("\n<i>⏳ ഈ സിനിമ ഉടൻ ഡാറ്റാബേസിൽ അപ്‌ലോഡ് ചെയ്യുന്നതാണ്, അല്ലെങ്കിൽ പേരിന്റെ സ്പെല്ലിംഗ് ശരിയാണോ എന്ന് പരിശോധിക്കുക!</i>")
+            msg_text = "\n".join(lines)
+    else:
+        if is_group:
+            msg_text = (
+                f"<b>Hᴇʏ {user_mention}, sᴏʀʀʏ ɴᴏ ꜰɪʟᴇs ᴡᴇʀᴇ ꜰᴏᴜɴᴅ ꜰᴏʀ ʏᴏᴜʀ ʀᴇǫᴜᴇꜱᴛ '{html.escape(search)}'😕\n\n"
+                f"ᴄʜᴇᴄᴋ ʏᴏᴜʀ sᴘᴇʟʟɪɴɢ ɪɴ ɢᴏᴏɢʟᴇ ᴀɴᴅ ᴛʀʏ ᴀɢᴀɪɴ 😃\n\n"
+                f"<i>🕐 This message will be deleted in 3 minutes.</i></b>"
+            )
+        else:
+            msg_text = f"<b>Hᴇʏ {user_mention}, no files found in database for '<i>{html.escape(search)}</i>'</b>"
+
+    if is_group:
+        if rel_info and "deleted in 3 minutes" not in msg_text:
+            msg_text += "\n\n<i>🕐 This message will be deleted in 3 minutes.</i>"
+        from utils import should_use_group_ephemeral, send_ephemeral_group_message, schedule_ephemeral_message_delete
+        if await should_use_group_ephemeral(message.chat.id, uid):
+            ep_msg = await send_ephemeral_group_message(
+                client=client,
+                chat_id=message.chat.id,
+                receiver_user_id=uid,
+                text=msg_text,
+                reply_to_message_id=message.id
+            )
+            if ep_msg and getattr(ep_msg, "id", None):
+                schedule_ephemeral_message_delete(client, message.chat.id, ep_msg.id, uid, delay=180)
+                return
+        sent_msg = await message.reply_text(msg_text, parse_mode=enums.ParseMode.HTML, reply_to_message_id=message.id)
+        if sent_msg:
+            schedule_filter_message_delete(client, sent_msg.chat.id, sent_msg.id, delay=180)
+            schedule_filter_message_delete(client, message.chat.id, message.id, delay=180)
+    else:
+        await message.reply_text(msg_text, parse_mode=enums.ParseMode.HTML, reply_to_message_id=message.id)
+
+
 async def auto_filter(client, name, msg, reply_msg=None, ai_search=True, spoll=False):
     if is_gdbot_client(client):
         logger.info(f"[AUTO_FILTER SKIP] Client is GDBOT (admin backend). Skipping search for '{name}'.")
@@ -4194,21 +4296,7 @@ async def auto_filter(client, name, msg, reply_msg=None, ai_search=True, spoll=F
             logger.info(f"[MAIN BOT NORMAL FILTER ROUTE] query='{search}' chat_id={message.chat.id}")
             files, offset, total_results = await get_search_results(message.chat.id, search.lower(), max_results=100, offset=0, filter=True)
             if not files:
-                uid = message.from_user.id if (message and message.from_user) else 0
-                u_name = html.escape(message.from_user.first_name if (message and message.from_user) else "User")
-                user_mention = f"<a href='tg://user?id={uid}'>{u_name}</a>" if uid else u_name
-                if message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]:
-                    msg_text = (
-                        f"<b>Hᴇʏ {user_mention}, sᴏʀʀʏ ɴᴏ ꜰɪʟᴇs ᴡᴇʀᴇ ꜰᴏᴜɴᴅ ꜰᴏʀ ʏᴏᴜʀ ʀᴇǫᴜᴇꜱᴛ '{html.escape(search)}'😕\n\n"
-                        f"ᴄʜᴇᴄᴋ ʏᴏᴜʀ sᴘᴇʟʟɪɴɢ ɪɴ ɢᴏᴏɢʟᴇ ᴀɴᴅ ᴛʀʏ ᴀɢᴀɪɴ 😃\n\n"
-                        f"<i>🕐 This message will be deleted in 3 minutes.</i></b>"
-                    )
-                    sent_msg = await message.reply_text(msg_text, parse_mode=enums.ParseMode.HTML, reply_to_message_id=message.id)
-                    if sent_msg:
-                        schedule_filter_message_delete(client, sent_msg.chat.id, sent_msg.id, delay=180)
-                        schedule_filter_message_delete(client, message.chat.id, message.id, delay=180)
-                else:
-                    await message.reply_text(f"<b>Hᴇʏ {user_mention}, no files found in database for '<i>{html.escape(search)}</i>'</b>", parse_mode=enums.ParseMode.HTML, reply_to_message_id=message.id)
+                await _send_not_found_or_release_reply(client, message, search)
                 return
 
             await render_normal_grouped_results(client=client, message=message, query_text=search, files=files, reply_msg=reply_msg, page=0)
@@ -4242,21 +4330,7 @@ async def auto_filter(client, name, msg, reply_msg=None, ai_search=True, spoll=F
         if files:
             await render_normal_grouped_results(client=client, message=message, query_text=search, files=files, reply_msg=None, page=0)
         else:
-            uid = message.from_user.id if (message and message.from_user) else 0
-            u_name = html.escape(message.from_user.first_name if (message and message.from_user) else "User")
-            user_mention = f"<a href='tg://user?id={uid}'>{u_name}</a>" if uid else u_name
-            if message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]:
-                msg_text = (
-                    f"<b>Hᴇʏ {user_mention}, sᴏʀʀʏ ɴᴏ ꜰɪʟᴇs ᴡᴇʀᴇ ꜰᴏᴜɴᴅ ꜰᴏʀ ʏᴏᴜʀ ʀᴇǫᴜᴇꜱᴛ '{html.escape(search)}'😕\n\n"
-                    f"ᴄʜᴇᴄᴋ ʏᴏᴜʀ sᴘᴇʟʟɪɴɢ ɪɴ ɢᴏᴏɢʟᴇ ᴀɴᴅ ᴛʀʏ ᴀɢᴀɪɴ 😃\n\n"
-                    f"<i>🕐 This message will be deleted in 3 minutes.</i></b>"
-                )
-                sent_msg = await message.reply_text(msg_text, parse_mode=enums.ParseMode.HTML, reply_to_message_id=message.id)
-                if sent_msg:
-                    schedule_filter_message_delete(client, sent_msg.chat.id, sent_msg.id, delay=180)
-                    schedule_filter_message_delete(client, message.chat.id, message.id, delay=180)
-            else:
-                await message.reply_text(f"<b>Hᴇʏ {user_mention}, no files found in database for '<i>{html.escape(search)}</i>'</b>", parse_mode=enums.ParseMode.HTML, reply_to_message_id=message.id)
+            await _send_not_found_or_release_reply(client, message, search)
         return
 
 
@@ -7558,21 +7632,7 @@ async def child_filter_message_handler(client: Client, message: Message):
     logger.info(f"[CHILD BOT DB RESULTS] bot=@{child_u} query='{search}' total_results={total_results} returned={len(files) if files else 0}")
 
     if not files:
-        uid = message.from_user.id if (message and message.from_user) else 0
-        u_name = html.escape(message.from_user.first_name if (message and message.from_user) else "User")
-        user_mention = f"<a href='tg://user?id={uid}'>{u_name}</a>" if uid else u_name
-        if is_group:
-            msg_text = (
-                f"<b>Hᴇʏ {user_mention}, sᴏʀʀʏ ɴᴏ ꜰɪʟᴇs ᴡᴇʀᴇ ꜰᴏᴜɴᴅ ꜰᴏʀ ʏᴏᴜʀ ʀᴇǫᴜᴇꜱᴛ '{html.escape(search)}'😕\n\n"
-                f"ᴄʜᴇᴄᴋ ʏᴏᴜʀ sᴘᴇʟʟɪɴɢ ɪɴ ɢᴏᴏɢʟᴇ ᴀɴᴅ ᴛʀʏ ᴀɢᴀɪɴ 😃\n\n"
-                f"<i>🕐 This message will be deleted in 3 minutes.</i></b>"
-            )
-            sent_msg = await message.reply_text(msg_text, parse_mode=enums.ParseMode.HTML, reply_to_message_id=message.id)
-            if sent_msg:
-                schedule_filter_message_delete(client, sent_msg.chat.id, sent_msg.id, delay=180)
-                schedule_filter_message_delete(client, message.chat.id, message.id, delay=180)
-        else:
-            await message.reply_text(f"<b>Hᴇʏ {user_mention}, no files found in database for '<i>{html.escape(search)}</i>'</b>", parse_mode=enums.ParseMode.HTML, reply_to_message_id=message.id)
+        await _send_not_found_or_release_reply(client, message, search)
         return
 
     # Render Normal Filter Results with max 5 buttons per page and 20-min auto-delete

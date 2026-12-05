@@ -182,12 +182,13 @@ AUTO_SERIES_SEASON_SELECT      = "AUTO_SERIES_SEASON_SELECT"
 AUTO_SERIES_SAVING             = "AUTO_SERIES_SAVING"
 AUTO_SERIES_COMPLETE           = "AUTO_SERIES_COMPLETE"
 
-# Auto Movie Batch States
+# Auto Movie & Series Batch States
 AUTO_MOVIE_BATCH_LANGUAGE      = "AUTO_MOVIE_BATCH_LANGUAGE"
 AUTO_MOVIE_BATCH_QUALITY       = "AUTO_MOVIE_BATCH_QUALITY"
 AUTO_MOVIE_BATCH_WAIT          = "AUTO_MOVIE_BATCH_WAIT"
 AUTO_MOVIE_BATCH_SAVING        = "AUTO_MOVIE_BATCH_SAVING"
 AUTO_MOVIE_BATCH_COMPLETE      = "AUTO_MOVIE_BATCH_COMPLETE"
+AUTO_SERIES_BATCH_WAIT         = "AUTO_SERIES_BATCH_WAIT"
 
 def to_series_font(text: str) -> str:
     """Converts regular text to small-caps series styling font."""
@@ -1173,6 +1174,317 @@ def _log_background_task_result(task):
         )
 
 
+def _launch_auto_metadata_fetch(client: Client, chat_id: int | str, loading_msg: Message, target_text: str, uid: int, workflow: str):
+    """Spawn the background metadata+DB scan task for AUTO_MOVIE or AUTO_SERIES."""
+    import uuid
+    session_id = str(uuid.uuid4())[:8]
+
+    if workflow == "AUTO_MOVIE":
+        movie_data = temp.AUTO_MOVIE.get(uid) or {}
+        movie_data.update({"session_id": session_id, "user_id": uid, "chat_id": chat_id, "state": "FETCHING_METADATA"})
+        temp.AUTO_MOVIE[session_id] = movie_data
+        temp.AUTO_MOVIE[uid] = movie_data
+        task = asyncio.create_task(
+            fetch_auto_movie_metadata(client, chat_id, loading_msg, session_id, target_text, uid)
+        )
+        AUTO_MOVIE_METADATA_TASKS[session_id] = task
+        task.add_done_callback(lambda _t: AUTO_MOVIE_METADATA_TASKS.pop(session_id, None))
+        task.add_done_callback(_log_background_task_result)
+        return session_id
+
+    s_data = temp.AUTO_SERIES.get(uid) or {}
+    s_data.update({"session_id": session_id, "user_id": uid, "chat_id": chat_id, "state": "FETCHING_METADATA"})
+    temp.AUTO_SERIES[session_id] = s_data
+    temp.AUTO_SERIES[uid] = s_data
+    task = asyncio.create_task(
+        fetch_auto_series_metadata(client, chat_id, loading_msg, session_id, target_text, uid)
+    )
+    AUTO_SERIES_METADATA_TASKS[session_id] = task
+    task.add_done_callback(lambda _t: AUTO_SERIES_METADATA_TASKS.pop(session_id, None))
+    task.add_done_callback(_log_background_task_result)
+    return session_id
+
+
+async def _present_auto_search_candidates(
+    client: Client,
+    uid: int,
+    chat_id: int | str,
+    status_msg: Message,
+    query_text: str,
+    workflow: str,
+    back_cb: str | None = None,
+):
+    """Search IMDb & TMDB by name and show clickable inline candidate buttons for Auto Movie / Auto Series."""
+    import uuid
+    from utils import search_title_candidates
+
+    media_type = "movie" if workflow == "AUTO_MOVIE" else "tv"
+    label = "Movie" if workflow == "AUTO_MOVIE" else "Series"
+
+    await _safe_edit_message(
+        status_msg,
+        f"🔎 <b>Searching IMDb &amp; TMDB for {label}...</b>\n\n<code>{html.escape(query_text)}</code>",
+        parse_mode=enums.ParseMode.HTML,
+        timeout=5,
+    )
+
+    candidates = await search_title_candidates(query_text, media_type=media_type, limit=8)
+    if not candidates:
+        retry_cb = "sw#start_auto_movie" if workflow == "AUTO_MOVIE" else "sw#start_auto"
+        btns = [[
+            InlineKeyboardButton("🔎 Try Again", callback_data=retry_cb),
+            InlineKeyboardButton("❌ Cancel", callback_data="sw#auto_cancel"),
+        ]]
+        if back_cb:
+            btns.append([InlineKeyboardButton("« Back", callback_data=back_cb)])
+        return await _safe_edit_message(
+            status_msg,
+            f"❌ <b>No matching {label} found on IMDb/TMDB for:</b> <code>{html.escape(query_text)}</code>\n\n"
+            f"Try sending another name (with year) or paste an IMDb/TMDB link directly.",
+            reply_markup=InlineKeyboardMarkup(btns),
+            parse_mode=enums.ParseMode.HTML,
+            timeout=5,
+        )
+
+    pick_token = str(uuid.uuid4())[:8]
+    if not hasattr(temp, "AUTO_SEARCH_PICKS") or not isinstance(temp.AUTO_SEARCH_PICKS, dict):
+        temp.AUTO_SEARCH_PICKS = {}
+    if len(temp.AUTO_SEARCH_PICKS) > 150:
+        oldest_key = next(iter(temp.AUTO_SEARCH_PICKS))
+        temp.AUTO_SEARCH_PICKS.pop(oldest_key, None)
+
+    temp.AUTO_SEARCH_PICKS[pick_token] = {
+        "uid": uid,
+        "workflow": workflow,
+        "query": query_text,
+        "candidates": candidates,
+    }
+
+    rows = []
+    for idx, c in enumerate(candidates):
+        icon = "📺" if c.get("is_tv") else "🎬"
+        y_part = f" ({c['year']})" if c.get("year") else ""
+        src = c.get("source", "IMDb")
+        btn_label = f"{icon} {c['title']}{y_part} • {src}"
+        if len(btn_label) > 58:
+            btn_label = btn_label[:55] + "..."
+        rows.append([InlineKeyboardButton(btn_label, callback_data=f"sw#pick#{pick_token}#{idx}")])
+
+    nav_row = [
+        InlineKeyboardButton(
+            "🔎 Search Again",
+            callback_data="sw#start_auto_movie" if workflow == "AUTO_MOVIE" else "sw#start_auto",
+        ),
+        InlineKeyboardButton("❌ Cancel", callback_data="sw#auto_cancel"),
+    ]
+    rows.append(nav_row)
+    if back_cb:
+        rows.append([InlineKeyboardButton("« Back", callback_data=back_cb)])
+
+    await _safe_edit_message(
+        status_msg,
+        f"🎯 <b>Select the matching {label}:</b>\n\n"
+        f"Query: <code>{html.escape(query_text)}</code>\n"
+        f"<i>Tap any result below to fetch details and auto-scan DB files:</i>",
+        reply_markup=InlineKeyboardMarkup(rows),
+        parse_mode=enums.ParseMode.HTML,
+        timeout=5,
+    )
+
+
+async def _scan_unlinked_db_releases(scan_limit: int = 500, max_items: int = 40) -> list[dict]:
+    """
+    Scan the newest indexed video files in File DB and return titles that are not
+    yet linked in Super Filter (super_movies / super_series).
+    """
+    from database.ia_filterdb import col, sec_col, MULTIPLE_DATABASE
+    from database.series_db import get_cached_active_movies, get_cached_active_series, sfiles_col
+    from utils import extract_release_title_from_filename, is_video_file, is_subtitle_file
+
+    def _fetch_recent_docs() -> list[dict]:
+        proj = {"file_id": 1, "file_name": 1, "caption": 1}
+        docs = []
+        try:
+            cur = col.find({}, proj).sort([("_id", -1)]).limit(scan_limit)
+            docs.extend(list(cur))
+        except Exception as e:
+            logger.warning(f"[UNLINKED SCAN] primary col error: {e}")
+        if MULTIPLE_DATABASE and len(docs) < scan_limit:
+            try:
+                cur2 = sec_col.find({}, proj).sort([("_id", -1)]).limit(scan_limit - len(docs))
+                docs.extend(list(cur2))
+            except Exception as e:
+                logger.warning(f"[UNLINKED SCAN] sec_col error: {e}")
+        return docs
+
+    recent_docs, active_movies, active_series = await asyncio.gather(
+        asyncio.to_thread(_fetch_recent_docs),
+        get_cached_active_movies(ttl=5.0),
+        get_cached_active_series(ttl=5.0),
+    )
+
+    known_titles = set()
+    linked_file_ids = set()
+
+    def _add_known(val: str):
+        if not val:
+            return
+        nv = re.sub(r"[^a-z0-9]+", " ", str(val).lower()).strip()
+        if nv:
+            known_titles.add(nv)
+
+    for m in (active_movies or []):
+        _add_known(m.get("title"))
+        _add_known(m.get("normalized_title"))
+        for a in (m.get("aliases") or []) + (m.get("search_aliases") or []):
+            _add_known(a)
+        for fid in (m.get("file_ids") or []):
+            if fid:
+                linked_file_ids.add(fid)
+
+    for s in (active_series or []):
+        _add_known(s.get("name"))
+        _add_known(s.get("normalized_name"))
+        for a in (s.get("aliases") or []) + (s.get("search_aliases") or []):
+            _add_known(a)
+
+    recent_fids = [d.get("file_id") for d in recent_docs if d.get("file_id")]
+    if recent_fids:
+        try:
+            sf_cursor = sfiles_col.find({"file_id": {"$in": recent_fids}}, {"file_id": 1})
+            async for sf in sf_cursor:
+                fid = sf.get("file_id")
+                if fid:
+                    linked_file_ids.add(fid)
+        except Exception as e:
+            logger.debug(f"[UNLINKED SCAN] sfiles_col check warning: {e}")
+
+    groups: dict[tuple[str, bool], dict] = {}
+    for idx, doc in enumerate(recent_docs):
+        if not is_video_file(doc) or is_subtitle_file(doc):
+            continue
+        fid = doc.get("file_id")
+        parsed = extract_release_title_from_filename(doc.get("file_name", ""), doc.get("caption", ""))
+        if not parsed:
+            continue
+
+        norm_t = parsed["norm_title"]
+        is_ser = bool(parsed["is_series"])
+        key = (norm_t, is_ser)
+
+        grp = groups.get(key)
+        if grp is None:
+            grp = {
+                "title": parsed["title"],
+                "norm_title": norm_t,
+                "year": parsed.get("year"),
+                "is_series": is_ser,
+                "count": 0,
+                "first_seen_idx": idx,
+                "has_linked": False,
+            }
+            groups[key] = grp
+
+        grp["count"] += 1
+        if not grp["year"] and parsed.get("year"):
+            grp["year"] = parsed["year"]
+        if fid and fid in linked_file_ids:
+            grp["has_linked"] = True
+
+    unlinked = []
+    for (_norm_t, _is_ser), grp in groups.items():
+        if grp["has_linked"]:
+            continue
+        if grp["norm_title"] in known_titles:
+            continue
+        unlinked.append({
+            "title": grp["title"],
+            "year": grp["year"],
+            "is_series": grp["is_series"],
+            "count": grp["count"],
+            "first_seen_idx": grp["first_seen_idx"],
+        })
+
+    unlinked.sort(key=lambda x: x["first_seen_idx"])
+    return unlinked[:max_items]
+
+
+async def _render_unlinked_db_page(query: CallbackQuery, uid: int, page: int = 0, force_refresh: bool = False):
+    """Render paginated Unlinked DB Releases inside the /series menu."""
+    if not hasattr(temp, "UNLINKED_DB_CACHE") or not isinstance(temp.UNLINKED_DB_CACHE, dict):
+        temp.UNLINKED_DB_CACHE = {}
+
+    cached = temp.UNLINKED_DB_CACHE.get(uid)
+    now_ts = time.time()
+    if force_refresh or not cached or (now_ts - cached.get("ts", 0)) > 300:
+        await _safe_edit_message(
+            query.message,
+            "🔄 <b>Scanning latest DB files for unlinked movies &amp; series...</b>",
+            parse_mode=enums.ParseMode.HTML,
+            timeout=5,
+        )
+        items = await _scan_unlinked_db_releases(scan_limit=500, max_items=40)
+        temp.UNLINKED_DB_CACHE[uid] = {"ts": now_ts, "items": items}
+    else:
+        items = cached.get("items") or []
+
+    if not items:
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Refresh Scan", callback_data="sw#unlinked#refresh")],
+            [InlineKeyboardButton("« Back to Menu", callback_data="sw#main_menu")],
+        ])
+        return await _safe_edit_message(
+            query.message,
+            "✅ <b>All recent DB files are already linked in Super Filter!</b>\n\n"
+            "<i>(Checked the latest 500 indexed video files.)</i>",
+            reply_markup=markup,
+            parse_mode=enums.ParseMode.HTML,
+            timeout=5,
+        )
+
+    per_page = 8
+    total = len(items)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    end = min(start + per_page, total)
+
+    rows = []
+    for i in range(start, end):
+        it = items[i]
+        icon = "📺" if it.get("is_series") else "🎬"
+        y_str = f" ({it['year']})" if it.get("year") else ""
+        cnt = it.get("count", 1)
+        label = f"{icon} {it['title']}{y_str} • {cnt} file{'s' if cnt > 1 else ''}"
+        if len(label) > 58:
+            label = label[:55] + "..."
+        rows.append([InlineKeyboardButton(label, callback_data=f"sw#unpick#{i}")])
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"sw#unlinked#{page - 1}"))
+    nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data="sw#noop"))
+    if page + 1 < total_pages:
+        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"sw#unlinked#{page + 1}"))
+    if nav:
+        rows.append(nav)
+
+    rows.append([
+        InlineKeyboardButton("🔄 Refresh Scan", callback_data="sw#unlinked#refresh"),
+        InlineKeyboardButton("« Back to Menu", callback_data="sw#main_menu"),
+    ])
+
+    await _safe_edit_message(
+        query.message,
+        f"🆕 <b>Unlinked DB Releases ({total} detected)</b>\n\n"
+        f"<i>Latest movies &amp; series found in DB that are not in Super Filter yet.</i>\n"
+        f"Tap any title below to search IMDb/TMDB &amp; auto-add:",
+        reply_markup=InlineKeyboardMarkup(rows),
+        parse_mode=enums.ParseMode.HTML,
+        timeout=5,
+    )
+
+
 async def fetch_auto_movie_metadata(client: Client, chat_id: int | str, loading_msg: Message, session_id: str, text: str, uid: int):
     """
     Dedicated metadata task for Auto Movie Add.
@@ -1556,6 +1868,7 @@ async def fetch_auto_series_metadata(client: Client, chat_id: int | str, loading
             no_files_markup = InlineKeyboardMarkup([
                 [InlineKeyboardButton("⏳ Save as Coming Soon", callback_data=f"as_cs#{session_id}")],
                 [InlineKeyboardButton("🔄 Rescan", callback_data=f"as_rescan#{session_id}")],
+                [InlineKeyboardButton("📦 Batch Add Files", callback_data=f"as_batch:{session_id}")],
                 [InlineKeyboardButton("❌ Cancel", callback_data="sw#auto_cancel")]
             ])
             await _safe_edit_message(loading_msg, no_files_text, reply_markup=no_files_markup, parse_mode=enums.ParseMode.HTML, timeout=5)
@@ -1679,7 +1992,8 @@ async def fetch_auto_series_metadata(client: Client, chat_id: int | str, loading
             logger.warning(f"[AUTO SERIES ANNOUNCEMENT ERROR] {ae}")
 
         clear_wizard_session(uid)
-        temp.AUTO_SERIES.pop(session_id, None)
+        s_data["series_id"] = str(series_id)
+        temp.AUTO_SERIES[session_id] = s_data
         temp.AUTO_SERIES.pop(uid, None)
 
         # Progress 6: Final Success Message
@@ -1698,6 +2012,9 @@ async def fetch_auto_series_metadata(client: Client, chat_id: int | str, loading
             [
                 InlineKeyboardButton("🔎 Search Series", callback_data=f"as_search:{series_id}"),
                 InlineKeyboardButton("🏠 Close", callback_data="as_close")
+            ],
+            [
+                InlineKeyboardButton("📦 Batch Add Files", callback_data=f"as_batch:{session_id}")
             ]
         ])
         await _safe_edit_message(loading_msg, success_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML, timeout=5)
@@ -1793,6 +2110,67 @@ async def as_rescan_callback(client: Client, query: CallbackQuery):
         )
     )
     AUTO_SERIES_METADATA_TASKS[session_id] = task
+
+
+@Client.on_callback_query(filters.regex(r"^(as_batch:|asb_cancel:)"), group=-15)
+async def as_batch_callback(client: Client, query: CallbackQuery):
+    uid = query.from_user.id
+    if not _is_admin(uid):
+        return await query.answer("❌ Not authorized", show_alert=True)
+    data = query.data
+    if data.startswith("asb_cancel:"):
+        clear_wizard_session(uid)
+        temp.AUTO_SERIES_BATCH.pop(uid, None)
+        return await query.message.edit_text("❌ <b>Series Batch Add Files cancelled.</b>", parse_mode=enums.ParseMode.HTML)
+
+    session_id = data.split(":")[1]
+    s_data = temp.AUTO_SERIES.get(session_id) or temp.AUTO_SERIES.get(uid) or {}
+    if not s_data:
+        return await query.answer("⚠️ Session expired. Please restart /series.", show_alert=True)
+
+    series_id = s_data.get("series_id")
+    bdata = {
+        "series_id": str(series_id) if series_id else None,
+        "title": s_data.get("title", "Series"),
+        "year": s_data.get("year", "N/A"),
+        "poster": s_data.get("poster", ""),
+        "posters": s_data.get("posters", []),
+        "rating": s_data.get("rating", ""),
+        "genre": s_data.get("genre", "Drama"),
+        "description": s_data.get("description", ""),
+        "imdb_id": s_data.get("imdb_id", ""),
+        "tmdb_id": s_data.get("tmdb_id", ""),
+        "original_language": s_data.get("original_language", ""),
+        "user_id": uid,
+        "session_id": session_id,
+        "mode": "auto",
+        "state": AUTO_SERIES_BATCH_WAIT,
+        "files_added": 0,
+        "duplicates": 0
+    }
+    temp.AUTO_SERIES_BATCH[uid] = bdata
+    set_wizard_session(uid, workflow="SUPER_SERIES_BATCH", state=AUTO_SERIES_BATCH_WAIT, data=bdata, chat_id=query.message.chat.id)
+
+    try:
+        await query.answer()
+    except Exception:
+        pass
+
+    prompt_files = (
+        f"📦 <b>Batch Add Series Files (Auto-Detect)</b>\n\n"
+        f"📺 <b>Series:</b> <code>{html.escape(str(bdata.get('title', 'Series')))}</code> ({html.escape(str(bdata.get('year', '')) )})\n\n"
+        f"✨ <b>Language, Season, Episode &amp; Quality</b> will be automatically detected from every file (even if the filename spelling differs).\n\n"
+        f"👉 <b>How to map/add files:</b>\n"
+        f"1. Send: <code>/sbatch &lt;first_link&gt; &lt;last_link&gt;</code>\n"
+        f"2. Or paste the first &amp; last database channel links directly\n"
+        f"3. Or send: <code>/slink &lt;message_link&gt;</code>\n"
+        f"4. Or forward episode files here"
+    )
+    return await query.message.edit_text(
+        prompt_files,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"asb_cancel:{session_id}")]]),
+        parse_mode=enums.ParseMode.HTML
+    )
 
 
 @Client.on_callback_query(filters.regex(r"^(as_cs#|as_cs:)"), group=-15)
@@ -2686,6 +3064,9 @@ def _build_series_main_menu_markup(is_ephem: bool, is_reply_guard: bool) -> Inli
         ],
         [
             InlineKeyboardButton("🎬 Auto Movie Add", callback_data="sw#start_auto_movie")
+        ],
+        [
+            InlineKeyboardButton("🆕 Unlinked DB Releases", callback_data="sw#unlinked#0")
         ],
         [
             InlineKeyboardButton(ephem_btn_text, callback_data="sw#toggle_group_ephemeral")
@@ -5369,6 +5750,7 @@ async def _is_in_wizard_session_filter(_, __, message: Message) -> bool:
         uid in getattr(temp, "SERIES_WIZARD", {}) or
         uid in getattr(temp, "MOVIE_WIZARD", {}) or
         uid in getattr(temp, "AUTO_MOVIE_BATCH", {}) or
+        uid in getattr(temp, "AUTO_SERIES_BATCH", {}) or
         getattr(temp, "SETTING_SERIES_THUMB", {}).get(uid)):
         return True
     return False
@@ -5436,6 +5818,8 @@ async def wizard_text_handler(client: Client, message: Message):
             sess = {"user_id": uid, "workflow": "MANUAL_SERIES", "state": temp.SERIES_WIZARD[uid].get("state", MS_NAME), "data": temp.SERIES_WIZARD[uid]}
         elif getattr(temp, "AUTO_MOVIE_BATCH", {}).get(uid):
             sess = {"user_id": uid, "workflow": "SUPER_MOVIE_BATCH", "state": temp.AUTO_MOVIE_BATCH[uid].get("state", "WAIT_INPUT"), "data": temp.AUTO_MOVIE_BATCH[uid]}
+        elif getattr(temp, "AUTO_SERIES_BATCH", {}).get(uid):
+            sess = {"user_id": uid, "workflow": "SUPER_SERIES_BATCH", "state": temp.AUTO_SERIES_BATCH[uid].get("state", AUTO_SERIES_BATCH_WAIT), "data": temp.AUTO_SERIES_BATCH[uid]}
 
     if not sess:
         return
@@ -5458,42 +5842,28 @@ async def wizard_text_handler(client: Client, message: Message):
             m_imdb = re.search(r"(?:imdb\.com/title/)?(tt\d{5,12})", text, re.I)
             m_tmdb = re.search(r'(?:https?://)?(?:www\.)?themoviedb\.org/(movie|tv)/(\d+)', text, re.I)
 
-            if not m_imdb and not m_tmdb:
-                prompt_msg_id = movie_data.get("prompt_msg_id") or movie_data.get("prompt_message_id")
-                await safe_delete_message(client, chat_id, message.id)
-                if prompt_msg_id:
-                    await safe_delete_message(client, chat_id, prompt_msg_id)
-                pmsg = await client.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        "❌ <b>Invalid IMDb or TMDB URL.</b>\n\n"
-                        "Please send:\n\n"
-                        "<b>IMDb Movie:</b>\n"
-                        "<code>https://www.imdb.com/title/tt11948256/</code> or <code>tt11948256</code>\n\n"
-                        "<b>TMDB Movie:</b>\n"
-                        "<code>https://www.themoviedb.org/movie/863530</code>"
-                    ),
-                    reply_markup=InlineKeyboardMarkup([[
-                        InlineKeyboardButton("❌ Cancel", callback_data="sw#auto_cancel")
-                    ]]),
-                    parse_mode=enums.ParseMode.HTML
-                )
-                movie_data["prompt_msg_id"] = pmsg.id if pmsg else None
-                movie_data["prompt_message_id"] = pmsg.id if pmsg else None
-                return
-
             prompt_msg_id = movie_data.get("prompt_msg_id") or movie_data.get("prompt_message_id")
             await safe_delete_message(client, chat_id, message.id)
-
             if prompt_msg_id:
                 await safe_delete_message(client, chat_id, prompt_msg_id)
+
+            if not m_imdb and not m_tmdb:
+                search_msg = await client.send_message(
+                    chat_id=chat_id,
+                    text=f"🔎 <b>Searching IMDb &amp; TMDB for Movie...</b>\n\n<code>{html.escape(text)}</code>",
+                    parse_mode=enums.ParseMode.HTML
+                )
+                movie_data["prompt_msg_id"] = search_msg.id
+                movie_data["prompt_message_id"] = search_msg.id
+                await _present_auto_search_candidates(client, uid, chat_id, search_msg, text, "AUTO_MOVIE")
+                return
 
             logger.info(f"[AUTO MOVIE INPUT]\ntext={text}")
             loading_msg = await client.send_message(
                 chat_id=chat_id,
                 text=(
                     "🔎 <b>Processing Movie Data...</b>\n\n"
-                    f"Query:\n<code>{text}</code>\n\n"
+                    f"Query:\n<code>{html.escape(text)}</code>\n\n"
                     "Please wait..."
                 ),
                 parse_mode=enums.ParseMode.HTML
@@ -5501,26 +5871,7 @@ async def wizard_text_handler(client: Client, message: Message):
             print("### AM_STEP_01_PROCESSING_SENT ###", flush=True)
             logger.info("[AUTO MOVIE] PROCESSING MESSAGE SENT")
 
-            import uuid
-            session_id = str(uuid.uuid4())[:8]
-
-            task = asyncio.create_task(
-                fetch_auto_movie_metadata(
-                    client,
-                    chat_id,
-                    loading_msg,
-                    session_id,
-                    text,
-                    uid
-                )
-            )
-            AUTO_MOVIE_METADATA_TASKS[session_id] = task
-
-            def _done_movie_cb(t):
-                AUTO_MOVIE_METADATA_TASKS.pop(session_id, None)
-
-            task.add_done_callback(_done_movie_cb)
-            task.add_done_callback(_log_background_task_result)
+            _launch_auto_metadata_fetch(client, chat_id, loading_msg, text, uid, "AUTO_MOVIE")
 
             print("### AM_TASK_CREATED ###", flush=True)
             logger.info("[AUTO MOVIE] METADATA TASK CREATED")
@@ -5533,13 +5884,13 @@ async def wizard_text_handler(client: Client, message: Message):
         m_tmdb = re.search(r'(?:https?://)?(?:www\.)?themoviedb\.org/(movie|tv)/(\d+)', text, re.I)
 
         if not m_imdb and not m_tmdb:
-            return await message.reply_text(
-                "❌ <b>Invalid IMDb or TMDB URL.</b>\n\n"
-                "Please send a valid Series URL or ID.\n\n"
-                "Example:\n<code>https://www.imdb.com/title/tt9288030/</code> or <code>tt9288030</code>",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="sw#auto_cancel")]]),
+            search_msg = await message.reply_text(
+                f"🔎 <b>Searching IMDb &amp; TMDB for Series...</b>\n\n<code>{html.escape(text)}</code>",
                 parse_mode=enums.ParseMode.HTML
             )
+            s_data["prompt_msg_id"] = search_msg.id
+            await _present_auto_search_candidates(client, uid, chat_id, search_msg, text, "AUTO_SERIES")
+            return
 
         print("### AS_INPUT ###", flush=True)
         logger.info(f"[AS_INPUT] text={text}")
@@ -5550,26 +5901,7 @@ async def wizard_text_handler(client: Client, message: Message):
         print("### AS_PROCESSING_SENT ###", flush=True)
         logger.info(f"[AS_PROCESSING_SENT] user_id={uid} chat_id={chat_id}")
 
-        import uuid
-        session_id = str(uuid.uuid4())[:8]
-
-        task = asyncio.create_task(
-            fetch_auto_series_metadata(
-                client,
-                chat_id,
-                loading_msg,
-                session_id,
-                text,
-                uid
-            )
-        )
-        AUTO_SERIES_METADATA_TASKS[session_id] = task
-
-        def _done_series_cb(t):
-            AUTO_SERIES_METADATA_TASKS.pop(session_id, None)
-
-        task.add_done_callback(_done_series_cb)
-        task.add_done_callback(_log_background_task_result)
+        session_id = _launch_auto_metadata_fetch(client, chat_id, loading_msg, text, uid, "AUTO_SERIES")
 
         print("### AS_TASK_CREATED ###", flush=True)
         logger.info(f"[AS_TASK_CREATED] session_id={session_id}")
@@ -6176,21 +6508,42 @@ async def wizard_text_handler(client: Client, message: Message):
             return
 
 
-    # ── Super Movie Batch Handler ────────────────────────────────────────────
-    elif workflow == "SUPER_MOVIE_BATCH":
-        batch_data = temp.AUTO_MOVIE_BATCH.get(uid, {})
-        movie_id = batch_data.get("movie_id")
-        session_id = batch_data.get("session_id")
-        # Support batch links or message forwarded
-        from database.series_db import sync_existing_movie_filter, get_super_movie
-        if movie_id:
-            res = await sync_existing_movie_filter(movie_id)
-            clear_wizard_session(uid)
-            temp.AUTO_MOVIE_BATCH.pop(uid, None)
-            return await message.reply_text(
-                f"✅ <b>Files batch synced to Super Movie!</b>\n\nTotal Files: <b>{res.get('total_files', 0)}</b>",
-                parse_mode=enums.ParseMode.HTML
-            )
+    # ── Super Movie / Series Batch Handler ───────────────────────────────────
+    elif workflow in ("SUPER_MOVIE_BATCH", "SUPER_SERIES_BATCH"):
+        links_found = re.findall(r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s]+", text or "")
+        if links_found:
+            status_msg = await message.reply_text("🔄 <b>Fetching batch files from channel link(s)...</b>", parse_mode=enums.ParseMode.HTML)
+            target_msgs = await _fetch_batch_messages_from_links(client, links_found, is_range=(len(links_found) >= 2))
+            if not target_msgs:
+                return await status_msg.edit_text("❌ <b>No media files found in the provided link(s).</b>", parse_mode=enums.ParseMode.HTML)
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+            if workflow == "SUPER_SERIES_BATCH":
+                return await _process_auto_batch_series_files(client, target_msgs, uid, message)
+            return await _process_auto_batch_movie_files(client, target_msgs, uid, message)
+
+        if workflow == "SUPER_MOVIE_BATCH":
+            batch_data = temp.AUTO_MOVIE_BATCH.get(uid, {})
+            movie_id = batch_data.get("movie_id")
+            if movie_id:
+                from database.series_db import sync_existing_movie_filter
+                res = await sync_existing_movie_filter(movie_id)
+                clear_wizard_session(uid)
+                temp.AUTO_MOVIE_BATCH.pop(uid, None)
+                return await message.reply_text(
+                    f"✅ <b>Files batch synced to Super Movie!</b>\n\nTotal Files: <b>{res.get('total_files', 0)}</b>",
+                    parse_mode=enums.ParseMode.HTML
+                )
+        return await message.reply_text(
+            "📥 <b>Please send database channel links or forward files:</b>\n\n"
+            "• <code>/sbatch &lt;first_link&gt; &lt;last_link&gt;</code>\n"
+            "• Or paste the first and last channel links\n"
+            "• Or forward the files directly here\n"
+            "• Send <code>/cancel</code> to cancel",
+            parse_mode=enums.ParseMode.HTML
+        )
 
     elif workflow == "SERIES_WIZARD_EDIT_POSTER":
         from utils import extract_poster_file_id
@@ -6514,17 +6867,53 @@ async def wizard_text_handler(client: Client, message: Message):
 
 def _parse_telegram_link(link: str) -> tuple[int | str, int] | None:
     link = str(link).strip()
-    m_priv = re.search(r"t\.me/c/(\d+)/(\d+)", link)
+    m_priv = re.search(r"(?:t\.me|telegram\.me|telegram\.dog)/c/(\d+)/(?:\d+/)?(\d+)", link)
     if m_priv:
         cid = int(f"-100{m_priv.group(1)}")
         mid = int(m_priv.group(2))
         return cid, mid
-    m_pub = re.search(r"t\.me/([a-zA-Z0-9_]+)/(\d+)", link)
+    m_pub = re.search(r"(?:t\.me|telegram\.me|telegram\.dog)/([a-zA-Z0-9_]+)/(?:\d+/)?(\d+)", link)
     if m_pub:
         cid = m_pub.group(1)
         mid = int(m_pub.group(2))
         return cid, mid
     return None
+
+
+async def _fetch_batch_messages_from_links(client: Client, args: list[str], is_range: bool = True) -> list[Message]:
+    """Fetch media messages cleanly in batches of 100 from /sbatch range or individual /slink args."""
+    target_msgs = []
+    if is_range and len(args) >= 2:
+        p1 = _parse_telegram_link(args[0])
+        p2 = _parse_telegram_link(args[1])
+        if not p1 or not p2 or p1[0] != p2[0]:
+            return []
+        c_id = p1[0]
+        start_id = min(p1[1], p2[1])
+        end_id = max(p1[1], p2[1])
+        all_ids = list(range(start_id, end_id + 1))
+        for idx in range(0, len(all_ids), 100):
+            chunk = all_ids[idx:idx + 100]
+            try:
+                res = await client.get_messages(c_id, chunk if len(chunk) > 1 else chunk[0])
+                msgs = res if isinstance(res, list) else ([res] if res else [])
+                for msg in msgs:
+                    if msg and (getattr(msg, "document", None) or getattr(msg, "video", None)):
+                        target_msgs.append(msg)
+            except Exception as ex:
+                logger.warning(f"[BATCH FETCH CHUNK ERROR] chat={c_id} err={ex}")
+        return target_msgs
+
+    for arg in args:
+        p = _parse_telegram_link(arg)
+        if p:
+            try:
+                msg = await client.get_messages(p[0], p[1])
+                if msg and (getattr(msg, "document", None) or getattr(msg, "video", None)):
+                    target_msgs.append(msg)
+            except Exception:
+                pass
+    return target_msgs
 
 async def _extract_media_file_doc(media_msg: Message) -> dict | None:
     if not media_msg or not media_msg.media:
@@ -6725,56 +7114,309 @@ async def _handle_incoming_media_for_movie(client: Client, message: Message, uid
             )
             return await message.reply_text(summary, reply_markup=_build_mm_batch_keyboard(), parse_mode=enums.ParseMode.HTML)
 
-    bdata = temp.AUTO_MOVIE_BATCH.get(uid)
-    if not bdata:
-        return
-    f_doc = await _extract_media_file_doc(message)
-    if not f_doc:
-        return
+async def _ensure_auto_batch_movie_id(uid: int, bdata: dict) -> str | None:
+    """Create or resolve a Super Movie document for Auto Movie Batch even if not saved yet."""
+    if bdata.get("movie_id"):
+        return str(bdata["movie_id"])
+    from database.series_db import create_super_movie
+    sess_id = bdata.get("session_id")
+    m_src = (temp.AUTO_MOVIE.get(sess_id) if sess_id else None) or temp.AUTO_MOVIE.get(uid) or {}
+    scan_res = m_src.get("scan") or {}
+    matched = scan_res.get("matching_files") or []
+    init_fids = [f["file_id"] for f in matched if isinstance(f, dict) and f.get("file_id")]
+    grouped = m_src.get("grouped") or {}
+    init_langs = list(grouped.keys()) if grouped else []
+    init_quals = list({q for l in grouped.values() for q in l.keys()}) if grouped else []
+    poster = bdata.get("poster") or m_src.get("poster") or ""
+    posters = bdata.get("posters") or m_src.get("posters") or ([poster] if poster else [])
+    movie_id = await create_super_movie({
+        "title": bdata.get("title") or m_src.get("title") or "Movie",
+        "year": bdata.get("year") or m_src.get("year") or "N/A",
+        "genre": bdata.get("genre") or m_src.get("genre") or "N/A",
+        "rating": bdata.get("rating") or m_src.get("rating") or "",
+        "poster": poster,
+        "posters": posters,
+        "description": bdata.get("description") or m_src.get("description") or "",
+        "languages": init_langs,
+        "qualities": init_quals,
+        "file_ids": init_fids,
+        "imdb_id": bdata.get("imdb_id") or m_src.get("imdb_id"),
+        "tmdb_id": bdata.get("tmdb_id") or m_src.get("tmdb_id"),
+        "original_language": bdata.get("original_language") or m_src.get("original_language") or "",
+        "created_by": uid,
+        "status": "active",
+        "coming_soon": False
+    })
+    bdata["movie_id"] = str(movie_id)
+    if sess_id and sess_id in getattr(temp, "AUTO_MOVIE", {}):
+        temp.AUTO_MOVIE[sess_id]["movie_id"] = str(movie_id)
+    temp.AUTO_MOVIE_BATCH[uid] = bdata
+    return str(movie_id)
 
-    from database.series_db import super_movies_col
+
+async def _ensure_auto_batch_series_id(uid: int, bdata: dict) -> str | None:
+    """Create or resolve a Super Series document for Auto Series Batch."""
+    if bdata.get("series_id"):
+        return str(bdata["series_id"])
+    from database.series_db import get_series_by_name, create_series, _normalize
+    sess_id = bdata.get("session_id")
+    s_src = (temp.AUTO_SERIES.get(sess_id) if sess_id else None) or temp.AUTO_SERIES.get(uid) or {}
+    s_title = bdata.get("title") or s_src.get("title") or "Series"
+    existing = await get_series_by_name(_normalize(s_title))
+    if existing:
+        series_id = str(existing["_id"])
+    else:
+        poster = bdata.get("poster") or s_src.get("poster") or ""
+        posters = bdata.get("posters") or s_src.get("posters") or ([poster] if poster else [])
+        series_id = await create_series({
+            "name": s_title,
+            "year": bdata.get("year") or s_src.get("year") or "N/A",
+            "genre": bdata.get("genre") or s_src.get("genre") or "Drama",
+            "rating": bdata.get("rating") or s_src.get("rating") or "",
+            "poster": poster,
+            "posters": posters,
+            "description": bdata.get("description") or s_src.get("description") or "",
+            "languages": [],
+            "seasons": [],
+            "qualities": [],
+            "imdb_id": bdata.get("imdb_id") or s_src.get("imdb_id") or "",
+            "tmdb_id": bdata.get("tmdb_id") or s_src.get("tmdb_id") or "",
+            "original_language": bdata.get("original_language") or s_src.get("original_language") or "",
+            "created_by": uid,
+            "status": "active",
+            "coming_soon": False
+        })
+    bdata["series_id"] = str(series_id)
+    if sess_id and sess_id in getattr(temp, "AUTO_SERIES", {}):
+        temp.AUTO_SERIES[sess_id]["series_id"] = str(series_id)
+    temp.AUTO_SERIES_BATCH[uid] = bdata
+    return str(series_id)
+
+
+async def _process_auto_batch_movie_files(client: Client, target_msgs: list, uid: int, reply_target: Message):
+    """Map channel batch/forwarded files to a Super Movie with automatic Language & Quality detection."""
+    from database.series_db import super_movies_col, get_super_movie, schedule_delayed_filter_announcement
+    from plugins.pm_filter import resolve_file_language
+    from utils import normalize_language_name
     from bson import ObjectId
 
-    movie_id = bdata.get("movie_id")
+    bdata = temp.AUTO_MOVIE_BATCH.get(uid) or {}
+    movie_id = await _ensure_auto_batch_movie_id(uid, bdata)
+    if not movie_id:
+        return await reply_target.reply_text("❌ <b>Could not create/resolve Super Movie record.</b>", parse_mode=enums.ParseMode.HTML)
+
+    existing_doc = await get_super_movie(movie_id) or {}
+    existing_fids = set(existing_doc.get("file_ids") or [])
+
     m_title = bdata.get("title", "Movie")
     m_year = bdata.get("year", "N/A")
-    m_lang = bdata.get("language", "Malayalam")
-    m_qual = bdata.get("quality", "720p")
+    orig_lang = normalize_language_name(bdata.get("original_language")) if bdata.get("original_language") else None
+    is_manual = (bdata.get("mode") == "manual" and bdata.get("language") and bdata.get("quality"))
 
-    logger.info(f"[AUTO MOVIE BATCH] FILE RECEIVED file={f_doc['file_name']}")
-    if movie_id:
-        logger.info("[AUTO MOVIE BATCH] SAVE START")
-        await super_movies_col.update_one(
-            {"_id": ObjectId(movie_id)},
-            {"$addToSet": {"file_ids": f_doc["file_id"]}}
-        )
-        logger.info("[AUTO MOVIE BATCH] SAVE COMPLETE")
+    added_fids = []
+    assoc_updates = {}
+    langs_seen = set()
+    quals_seen = set()
+    breakdown = {}
+    added_count = 0
+    dup_count = 0
+
+    for tmsg in target_msgs:
+        f_doc = await _extract_media_file_doc(tmsg)
+        if not f_doc:
+            continue
+        fid = f_doc["file_id"]
+        fname = f_doc.get("file_name", "")
+        cap = f_doc.get("caption") or ""
+
+        if is_manual:
+            m_lang = bdata["language"]
+            m_qual = bdata["quality"]
+        else:
+            m_lang = resolve_file_language(fname, cap, metadata=bdata, default_fallback=orig_lang or "Malayalam")
+            m_qual = extract_quality_from_filename(f"{fname} {cap}")
+
+        langs_seen.add(m_lang)
+        quals_seen.add(m_qual)
+        breakdown.setdefault(m_lang, {})[m_qual] = breakdown.get(m_lang, {}).get(m_qual, 0) + 1
+        assoc_updates[f"file_associations.{fid}"] = {"language": m_lang, "quality": m_qual}
+        assoc_updates[f"file_map.{fid}"] = {"language": m_lang, "quality": m_qual}
+
+        if fid in existing_fids or fid in added_fids:
+            dup_count += 1
+        else:
+            added_fids.append(fid)
+            added_count += 1
+
+    if assoc_updates or added_fids:
+        update_ops = {
+            "$set": {
+                **assoc_updates,
+                "status": "active",
+                "coming_soon": False,
+                "updated_at": datetime.utcnow()
+            }
+        }
+        add_sets = {}
+        if added_fids:
+            add_sets["file_ids"] = {"$each": added_fids}
+        if langs_seen:
+            add_sets["languages"] = {"$each": sorted(list(langs_seen))}
+        if quals_seen:
+            add_sets["qualities"] = {"$each": sorted(list(quals_seen))}
+        if add_sets:
+            update_ops["$addToSet"] = add_sets
+        await super_movies_col.update_one({"_id": ObjectId(movie_id)}, update_ops)
+
         try:
-            from database.series_db import schedule_delayed_filter_announcement
             await schedule_delayed_filter_announcement(filter_type="movie", filter_id=str(movie_id), delay=60)
         except Exception as ae:
             logger.warning(f"[AUTO MOVIE BATCH ANNOUNCEMENT ERROR] {ae}")
 
-    bdata["files_added"] = bdata.get("files_added", 0) + 1
+    bdata["files_added"] = bdata.get("files_added", 0) + added_count
+    bdata["duplicates"] = bdata.get("duplicates", 0) + dup_count
     temp.AUTO_MOVIE_BATCH[uid] = bdata
 
-    if send_reply:
-        summary = (
-            "📦 <b>AUTO MOVIE BATCH COMPLETE</b>\n\n"
-            f"🎬 <b>Movie:</b> <code>{html.escape(m_title)}</code>\n"
-            f"📅 <b>Year:</b> <code>{html.escape(str(m_year))}</code>\n\n"
-            f"🌐 <b>Language:</b> <code>{html.escape(m_lang)}</code>\n"
-            f"🎞 <b>Quality:</b> <code>{html.escape(m_qual)}</code>\n\n"
-            f"📁 <b>Files Added:</b> <code>{bdata['files_added']}</code>\n"
-            f"♻️ <b>Duplicates:</b> <code>{bdata.get('duplicates', 0)}</code>\n\n"
-            "✅ <b>Files linked to Super Movie Filter.</b>"
+    lines = []
+    for l_name, q_map in breakdown.items():
+        q_str = ", ".join(f"{q} ({cnt})" for q, cnt in q_map.items())
+        lines.append(f"• <b>{html.escape(l_name)}:</b> {html.escape(q_str)}")
+    breakdown_text = "\n".join(lines) if lines else "• <i>No files parsed</i>"
+
+    summary = (
+        "✅ <b>BATCH FILES CONFIRMED &amp; ADDED! (OK)</b>\n\n"
+        f"🎬 <b>Movie:</b> <code>{html.escape(str(m_title))}</code> ({html.escape(str(m_year))})\n"
+        f"📥 <b>Files Scanned in Range:</b> <code>{len(target_msgs)}</code>\n"
+        f"🆕 <b>New Files Added:</b> <code>{added_count}</code>\n"
+        f"♻️ <b>Already Linked / Duplicates:</b> <code>{dup_count}</code>\n\n"
+        f"🌐 <b>Detected Languages &amp; Qualities:</b>\n"
+        f"{breakdown_text}\n\n"
+        f"✔️ <b>Status: OK — Super Movie Filter updated &amp; ready!</b>"
+    )
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔎 Search Movie", callback_data=f"amb_search:{movie_id}")],
+        [InlineKeyboardButton("📦 Add More Batch", callback_data=f"am_batch:{bdata.get('session_id')}")],
+        [InlineKeyboardButton("🏠 Close", callback_data="amb_close")]
+    ])
+    return await reply_target.reply_text(summary, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+
+
+async def _process_auto_batch_series_files(client: Client, target_msgs: list, uid: int, reply_target: Message):
+    """Map channel batch/forwarded files to a Super Series with automatic Language, Season, Episode & Quality detection."""
+    from database.series_db import add_series_file, series_col, schedule_delayed_filter_announcement
+    from plugins.pm_filter import resolve_file_language
+    from utils import normalize_language_name
+    from bson import ObjectId
+
+    bdata = temp.AUTO_SERIES_BATCH.get(uid) or {}
+    series_id = await _ensure_auto_batch_series_id(uid, bdata)
+    if not series_id:
+        return await reply_target.reply_text("❌ <b>Could not create/resolve Super Series record.</b>", parse_mode=enums.ParseMode.HTML)
+
+    s_title = bdata.get("title", "Series")
+    s_year = bdata.get("year", "N/A")
+    orig_lang = normalize_language_name(bdata.get("original_language")) if bdata.get("original_language") else None
+
+    added_count = 0
+    dup_count = 0
+    langs_seen = set()
+    seasons_seen = set()
+    quals_seen = set()
+    breakdown = {}
+
+    for tmsg in target_msgs:
+        f_doc = await _extract_media_file_doc(tmsg)
+        if not f_doc:
+            continue
+        fname = f_doc.get("file_name", "")
+        cap = f_doc.get("caption") or ""
+
+        s_lang = resolve_file_language(fname, cap, metadata=bdata, default_fallback=orig_lang or "English")
+        s_season = _extract_season_number(fname) or _extract_season_number(cap) or 1
+        s_ep = _extract_episode_number(fname) or _extract_episode_number(cap) or -1
+        s_qual = extract_quality_from_filename(f"{fname} {cap}")
+        if not s_qual or s_qual == "Unknown":
+            s_qual = "720p"
+
+        inserted, _ = await add_series_file({
+            "series_id": str(series_id),
+            "language": s_lang,
+            "season": int(s_season),
+            "episode": int(s_ep),
+            "quality": s_qual,
+            "chat_id": f_doc["chat_id"],
+            "message_id": f_doc["message_id"],
+            "file_id": f_doc["file_id"],
+            "file_name": fname,
+            "file_size": f_doc.get("file_size", 0)
+        })
+
+        langs_seen.add(s_lang)
+        seasons_seen.add(int(s_season))
+        quals_seen.add(s_qual)
+        breakdown.setdefault(int(s_season), {}).setdefault(s_lang, {})[s_qual] = breakdown.get(int(s_season), {}).get(s_lang, {}).get(s_qual, 0) + 1
+
+        if inserted:
+            added_count += 1
+        else:
+            dup_count += 1
+
+    if langs_seen or seasons_seen or quals_seen:
+        add_sets = {}
+        if langs_seen:
+            add_sets["languages"] = {"$each": sorted(list(langs_seen))}
+        if seasons_seen:
+            add_sets["seasons"] = {"$each": sorted(list(seasons_seen))}
+        if quals_seen:
+            add_sets["qualities"] = {"$each": sorted(list(quals_seen))}
+        await series_col.update_one(
+            {"_id": ObjectId(series_id)},
+            {
+                "$addToSet": add_sets,
+                "$set": {"status": "active", "coming_soon": False, "updated_at": datetime.utcnow()}
+            }
         )
-        markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔎 Search Movie", callback_data=f"amb_search:{movie_id}")],
-            [InlineKeyboardButton("➕ Add Another Quality", callback_data=f"am_batch:{bdata.get('session_id')}")],
-            [InlineKeyboardButton("🏠 Close", callback_data="amb_close")]
-        ])
-        await message.reply_text(summary, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+        try:
+            await schedule_delayed_filter_announcement(filter_type="series", filter_id=str(series_id), delay=60)
+        except Exception as ae:
+            logger.warning(f"[AUTO SERIES BATCH ANNOUNCEMENT ERROR] {ae}")
+
+    bdata["files_added"] = bdata.get("files_added", 0) + added_count
+    bdata["duplicates"] = bdata.get("duplicates", 0) + dup_count
+    temp.AUTO_SERIES_BATCH[uid] = bdata
+
+    lines = []
+    for s_num in sorted(breakdown.keys()):
+        lang_parts = []
+        for l_name, q_map in breakdown[s_num].items():
+            q_str = ", ".join(f"{q}: {cnt}" for q, cnt in q_map.items())
+            lang_parts.append(f"{html.escape(l_name)} ({html.escape(q_str)})")
+        lines.append(f"• <b>Season {s_num:02d}:</b> " + " | ".join(lang_parts))
+    breakdown_text = "\n".join(lines) if lines else "• <i>No files parsed</i>"
+
+    summary = (
+        "✅ <b>SERIES BATCH FILES CONFIRMED &amp; ADDED! (OK)</b>\n\n"
+        f"📺 <b>Series:</b> <code>{html.escape(str(s_title))}</code> ({html.escape(str(s_year))})\n"
+        f"📥 <b>Files Scanned in Range:</b> <code>{len(target_msgs)}</code>\n"
+        f"🆕 <b>New Episodes Added:</b> <code>{added_count}</code>\n"
+        f"♻️ <b>Already Linked / Duplicates:</b> <code>{dup_count}</code>\n\n"
+        f"📅 <b>Detected Seasons, Languages &amp; Qualities:</b>\n"
+        f"{breakdown_text}\n\n"
+        f"✔️ <b>Status: OK — Super Series Filter updated &amp; ready!</b>"
+    )
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔎 Search Series", callback_data=f"as_search:{series_id}")],
+        [InlineKeyboardButton("📦 Add More Batch", callback_data=f"as_batch:{bdata.get('session_id')}")],
+        [InlineKeyboardButton("🏠 Close", callback_data="as_close")]
+    ])
+    return await reply_target.reply_text(summary, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+
+
+    bdata = temp.AUTO_MOVIE_BATCH.get(uid)
+    if not bdata:
+        return
+    await _process_auto_batch_movie_files(client, [message], uid, message)
+    return
 
 
 @Client.on_message(filters.command(["sbatch", "slink"]) & filters.private, group=-8)
@@ -6788,12 +7430,13 @@ async def sbatch_slink_commands(client: Client, message: Message):
     state = sess.get("state") if sess else None
 
     is_series_batch = (workflow in ("SERIES_WIZARD", "MANUAL_SERIES") and (state in (S_BATCH_WAIT, MS_BATCH_WAIT) or temp.SERIES_WIZARD.get(uid)))
+    is_auto_series_batch = (workflow == "SUPER_SERIES_BATCH" or state == AUTO_SERIES_BATCH_WAIT or uid in getattr(temp, "AUTO_SERIES_BATCH", {}))
     is_movie_batch = (workflow in ("SUPER_MOVIE_BATCH", "MANUAL_MOVIE") and (state in (AUTO_MOVIE_BATCH_WAIT, MM_BATCH_WAIT) or temp.MOVIE_WIZARD.get(uid) or temp.AUTO_MOVIE_BATCH.get(uid)))
 
-    if not is_series_batch and not is_movie_batch:
+    if not is_series_batch and not is_auto_series_batch and not is_movie_batch:
         return await message.reply_text(
             "❌ <b>No active batch session.</b>\n\n"
-            "Please start a Manual Series/Movie Add or Auto Movie Batch Add session first.",
+            "Please start Auto Movie/Series Batch Add or Manual Series/Movie Add first.",
             parse_mode=enums.ParseMode.HTML
         )
 
@@ -6807,39 +7450,31 @@ async def sbatch_slink_commands(client: Client, message: Message):
             parse_mode=enums.ParseMode.HTML
         )
 
-    status_msg = await message.reply_text("🔄 <b>Processing batch link(s)...</b>", parse_mode=enums.ParseMode.HTML)
+    status_msg = await message.reply_text("🔄 <b>Fetching batch file(s) from database channel...</b>", parse_mode=enums.ParseMode.HTML)
 
-    target_msgs = []
     if len(args) >= 2 and cmd == "sbatch":
         p1 = _parse_telegram_link(args[0])
         p2 = _parse_telegram_link(args[1])
         if not p1 or not p2 or p1[0] != p2[0]:
-            return await status_msg.edit_text("❌ <b>Invalid message link range.</b> Links must be from the same channel.", parse_mode=enums.ParseMode.HTML)
-        c_id = p1[0]
-        start_id = min(p1[1], p2[1])
-        end_id = max(p1[1], p2[1])
-        for mid in range(start_id, end_id + 1):
-            try:
-                msg = await client.get_messages(c_id, mid)
-                if msg and (msg.document or msg.video):
-                    target_msgs.append(msg)
-            except Exception:
-                pass
+            return await status_msg.edit_text("❌ <b>Invalid message link range.</b> Both links must be from the same channel.", parse_mode=enums.ParseMode.HTML)
+        target_msgs = await _fetch_batch_messages_from_links(client, args, is_range=True)
     else:
-        for arg in args:
-            p = _parse_telegram_link(arg)
-            if p:
-                try:
-                    msg = await client.get_messages(p[0], p[1])
-                    if msg and (msg.document or msg.video):
-                        target_msgs.append(msg)
-                except Exception:
-                    pass
+        target_msgs = await _fetch_batch_messages_from_links(client, args, is_range=False)
 
     if not target_msgs:
         return await status_msg.edit_text("❌ <b>No media files found in the provided link(s).</b>", parse_mode=enums.ParseMode.HTML)
 
-    await status_msg.delete()
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
+
+    if is_auto_series_batch:
+        return await _process_auto_batch_series_files(client, target_msgs, uid, message)
+
+    if is_movie_batch and uid not in getattr(temp, "MOVIE_WIZARD", {}) and uid in getattr(temp, "AUTO_MOVIE_BATCH", {}):
+        return await _process_auto_batch_movie_files(client, target_msgs, uid, message)
+
     for tmsg in target_msgs:
         if is_series_batch:
             await _handle_incoming_media_for_series(client, tmsg, uid, send_reply=False)
@@ -6895,6 +7530,8 @@ async def series_and_movie_batch_media_receiver(client: Client, message: Message
 
     if (workflow in ("SERIES_WIZARD", "MANUAL_SERIES")) and (state in (S_BATCH_WAIT, MS_BATCH_WAIT) or temp.SERIES_WIZARD.get(uid)):
         await _handle_incoming_media_for_series(client, message, uid)
+    elif workflow == "SUPER_SERIES_BATCH" or state == AUTO_SERIES_BATCH_WAIT or uid in getattr(temp, "AUTO_SERIES_BATCH", {}):
+        await _process_auto_batch_series_files(client, [message], uid, message)
     elif (workflow in ("SUPER_MOVIE_BATCH", "MANUAL_MOVIE")) and (state in (AUTO_MOVIE_BATCH_WAIT, MM_BATCH_WAIT) or temp.MOVIE_WIZARD.get(uid) or temp.AUTO_MOVIE_BATCH.get(uid)):
         await _handle_incoming_media_for_movie(client, message, uid)
 
@@ -6953,6 +7590,82 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
             await query.message.edit_reply_markup(reply_markup=markup)
         except Exception:
             pass
+        return
+
+    if data == "sw#noop":
+        return
+
+    if data == "sw#main_menu":
+        clear_wizard_session(uid)
+        temp.AUTO_MOVIE.pop(uid, None)
+        temp.AUTO_SERIES.pop(uid, None)
+        temp.MOVIE_WIZARD.pop(uid, None)
+        temp.SERIES_WIZARD.pop(uid, None)
+        from database.series_db import is_group_ephemeral_mode, is_group_reply_guard
+        is_ephem = await is_group_ephemeral_mode()
+        is_reply_guard = await is_group_reply_guard()
+        markup = _build_series_main_menu_markup(is_ephem, is_reply_guard)
+        return await _safe_edit_message(
+            query.message,
+            "🎬 <b>Series &amp; Movie Management</b>\n\nChoose an option below to proceed:",
+            reply_markup=markup,
+            parse_mode=enums.ParseMode.HTML,
+            timeout=5,
+        )
+
+    if data.startswith("sw#unlinked#"):
+        arg = data.split("#", 2)[2]
+        force_refresh = (arg == "refresh")
+        page = 0 if force_refresh else int(arg) if arg.isdigit() else 0
+        return await _render_unlinked_db_page(query, uid, page=page, force_refresh=force_refresh)
+
+    if data.startswith("sw#unpick#"):
+        idx_str = data.split("#", 2)[2]
+        idx = int(idx_str) if idx_str.isdigit() else -1
+        cached = getattr(temp, "UNLINKED_DB_CACHE", {}).get(uid) or {}
+        items = cached.get("items") or []
+        if idx < 0 or idx >= len(items):
+            return await query.answer("List expired. Please refresh.", show_alert=True)
+        item = items[idx]
+        workflow = "AUTO_SERIES" if item.get("is_series") else "AUTO_MOVIE"
+        q_str = f"{item['title']} {item['year']}".strip() if item.get("year") else item["title"]
+        clear_wizard_session(uid)
+        if workflow == "AUTO_SERIES":
+            temp.AUTO_SERIES[uid] = {"state": "WAIT_IMDB", "user_id": uid, "chat_id": chat_id, "created_at": time.time()}
+        else:
+            temp.AUTO_MOVIE[uid] = {"state": "WAIT_IMDB", "user_id": uid, "chat_id": chat_id, "created_at": time.time()}
+        set_wizard_session(uid, workflow=workflow, state="WAIT_IMDB", data={}, chat_id=chat_id)
+        return await _present_auto_search_candidates(
+            client, uid, chat_id, query.message, q_str, workflow, back_cb="sw#unlinked#0"
+        )
+
+    if data.startswith("sw#pick#"):
+        parts = data.split("#")
+        if len(parts) < 4:
+            return await query.answer("Invalid selection.", show_alert=True)
+        pick_token, idx_str = parts[2], parts[3]
+        idx = int(idx_str) if idx_str.isdigit() else -1
+        pick_entry = getattr(temp, "AUTO_SEARCH_PICKS", {}).get(pick_token)
+        if not pick_entry:
+            return await query.answer("Search results expired. Please search again.", show_alert=True)
+        if pick_entry.get("uid") != uid and not _is_admin(uid):
+            return await query.answer("❌ Not your search menu.", show_alert=True)
+        cands = pick_entry.get("candidates") or []
+        if idx < 0 or idx >= len(cands):
+            return await query.answer("Invalid item.", show_alert=True)
+        cand = cands[idx]
+        target = cand["target"]
+        workflow = pick_entry["workflow"]
+        await _safe_edit_message(
+            query.message,
+            f"🔎 <b>Processing {'Movie' if workflow == 'AUTO_MOVIE' else 'Series'} Data...</b>\n\n"
+            f"<b>{html.escape(cand['title'])}</b>\n"
+            f"<code>{html.escape(target)}</code>\n\n"
+            f"Please wait...",
+            parse_mode=enums.ParseMode.HTML,
+            timeout=5,
+        )
+        _launch_auto_metadata_fetch(client, chat_id, query.message, target, uid, workflow)
         return
 
     if data == "sw#start_manual":
@@ -7693,8 +8406,10 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
 
         prompt_text = (
             "📺 <b>Automatic Series Add</b>\n\n"
-            "🔗 Send IMDb or TMDB link for the series\n\n"
+            "🔎 Send the <b>Series Name</b> (e.g. <code>Breaking Bad</code> or <code>Reacher 2022</code>)\n"
+            "<b>OR</b> paste an IMDb / TMDB link:\n\n"
             "<i>Accepted examples:</i>\n"
+            "• <code>Stranger Things</code>\n"
             "• <code>https://www.imdb.com/title/tt9288030/</code>\n"
             "• <code>https://www.themoviedb.org/tv/12345</code>\n"
             "• <code>tt9288030</code>"
@@ -7727,9 +8442,13 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
 
         prompt_text = (
             "🎬 <b>Auto Movie Add</b>\n\n"
-            "You selected <b>Auto Movie Add</b>.\n\n"
-            "Please send the <b>IMDb Movie URL or ID</b>.\n\n"
-            "Example:\n<code>https://www.imdb.com/title/tt11948256/</code>\n\nor:\n<code>tt11948256</code>"
+            "🔎 Send the <b>Movie Name</b> (e.g. <code>Marco 2024</code>)\n"
+            "<b>OR</b> paste an IMDb / TMDB URL or ID:\n\n"
+            "<i>Examples:</i>\n"
+            "• <code>Marco 2024</code>\n"
+            "• <code>https://www.imdb.com/title/tt11948256/</code>\n"
+            "• <code>https://www.themoviedb.org/movie/863530</code>\n"
+            "• <code>tt11948256</code>"
         )
         return await query.message.edit_text(
             prompt_text,
@@ -8429,7 +9148,7 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
 # ─── AUTO MOVIE CALLBACK HANDLER (am_) ───────────────────────────────────────
 # ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ 
 
-@Client.on_callback_query(filters.regex(r"^am_"), group=-15)
+@Client.on_callback_query(filters.regex(r"^(am_|amb_)"), group=-15)
 async def auto_movie_callbacks(client: Client, query: CallbackQuery):
     try:
         await query.answer()
@@ -8498,8 +9217,9 @@ async def auto_movie_callbacks(client: Client, query: CallbackQuery):
             logger.error(f"[AUTO MOVIE FILTER VERIFY] result=FAILED movie_id={movie_id}")
 
         clear_wizard_session(uid)
+        movie_data["movie_id"] = str(movie_id)
+        temp.AUTO_MOVIE[session_id] = movie_data
         temp.AUTO_MOVIE.pop(uid, None)
-        temp.AUTO_MOVIE.pop(session_id, None)
 
         try:
             from database.series_db import schedule_delayed_filter_announcement
@@ -8516,6 +9236,11 @@ async def auto_movie_callbacks(client: Client, query: CallbackQuery):
             f"🎬 <b>{title_esc} ({year_esc})</b>\n\n"
             f"📁 <b>Linked Files:</b> {tot_files}\n"
             f"<i>Super Movie Filter ID: <code>{movie_id}</code></i>",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔎 Search Movie", callback_data=f"amb_search:{movie_id}")],
+                [InlineKeyboardButton("📦 Batch Add Files", callback_data=f"am_batch:{session_id}")],
+                [InlineKeyboardButton("🏠 Close", callback_data="amb_close")]
+            ]),
             parse_mode=enums.ParseMode.HTML
         )
 
@@ -8615,25 +9340,69 @@ async def auto_movie_callbacks(client: Client, query: CallbackQuery):
 
     elif data.startswith("am_batch:"):
         session_id = data.split(":")[1]
-        movie_data = temp.AUTO_MOVIE.get(session_id) or temp.AUTO_MOVIE.get(uid)
+        movie_data = temp.AUTO_MOVIE.get(session_id) or temp.AUTO_MOVIE.get(uid) or {}
+        if not movie_data:
+            b_prev = temp.AUTO_MOVIE_BATCH.get(uid)
+            if b_prev and b_prev.get("session_id") == session_id:
+                movie_data = b_prev
         if not movie_data:
             return await query.answer("⚠️ Session expired.", show_alert=True)
 
-        logger.info("[AUTO MOVIE BATCH] START")
+        logger.info("[AUTO MOVIE BATCH] START AUTO-DETECT MODE")
         movie_id = movie_data.get("movie_id")
-        temp.AUTO_MOVIE_BATCH[uid] = {
+        bdata = {
             "movie_id": str(movie_id) if movie_id else None,
             "title": movie_data.get("title", "Movie"),
             "year": movie_data.get("year", "N/A"),
-            "user_id": uid,
-            "session_id": session_id,
-            "state": "AUTO_MOVIE_BATCH_LANGUAGE",
+            "poster": movie_data.get("poster", ""),
+            "posters": movie_data.get("posters", []),
+            "rating": movie_data.get("rating", ""),
+            "genre": movie_data.get("genre", "N/A"),
+            "description": movie_data.get("description", ""),
             "imdb_id": movie_data.get("imdb_id"),
             "tmdb_id": movie_data.get("tmdb_id"),
+            "original_language": movie_data.get("original_language", ""),
+            "user_id": uid,
+            "session_id": session_id,
+            "mode": "auto",
+            "state": AUTO_MOVIE_BATCH_WAIT,
             "files_added": 0,
             "duplicates": 0
         }
-        set_wizard_session(uid, workflow="SUPER_MOVIE_BATCH", state="AUTO_MOVIE_BATCH_LANGUAGE", data=temp.AUTO_MOVIE_BATCH[uid], chat_id=query.message.chat.id)
+        temp.AUTO_MOVIE_BATCH[uid] = bdata
+        set_wizard_session(uid, workflow="SUPER_MOVIE_BATCH", state=AUTO_MOVIE_BATCH_WAIT, data=bdata, chat_id=query.message.chat.id)
+
+        prompt_files = (
+            f"📦 <b>Batch Add Movie Files (Auto-Detect)</b>\n\n"
+            f"🎬 <b>Movie:</b> <code>{html.escape(str(bdata.get('title', 'Movie')))}</code> ({html.escape(str(bdata.get('year', '')) )})\n\n"
+            f"✨ <b>Language &amp; Quality</b> will be automatically detected from every file (even if the filename spelling differs).\n\n"
+            "👉 <b>How to map/add files:</b>\n"
+            "1. Send: <code>/sbatch &lt;first_link&gt; &lt;last_link&gt;</code>\n"
+            "2. Or paste the first &amp; last database channel links directly\n"
+            "3. Or send: <code>/slink &lt;message_link&gt;</code>\n"
+            "4. Or forward video/document files directly here"
+        )
+        btns = [
+            [InlineKeyboardButton("🎛 Manual Lang/Quality", callback_data=f"amb_manual:{session_id}")],
+            [InlineKeyboardButton("❌ Cancel", callback_data=f"amb_cancel:{session_id}")]
+        ]
+        return await query.message.edit_text(
+            prompt_files,
+            reply_markup=InlineKeyboardMarkup(btns),
+            parse_mode=enums.ParseMode.HTML
+        )
+
+    elif data.startswith("amb_manual:"):
+        session_id = data.split(":")[1]
+        bdata = temp.AUTO_MOVIE_BATCH.get(uid) or temp.AUTO_MOVIE.get(session_id) or temp.AUTO_MOVIE.get(uid) or {}
+        if not bdata:
+            return await query.answer("⚠️ Session expired.", show_alert=True)
+        bdata = dict(bdata)
+        bdata["mode"] = "manual"
+        bdata["state"] = AUTO_MOVIE_BATCH_LANGUAGE
+        bdata["session_id"] = session_id
+        temp.AUTO_MOVIE_BATCH[uid] = bdata
+        set_wizard_session(uid, workflow="SUPER_MOVIE_BATCH", state=AUTO_MOVIE_BATCH_LANGUAGE, data=bdata, chat_id=query.message.chat.id)
 
         lang_btns = [
             [InlineKeyboardButton("Malayalam", callback_data=f"amb_lang:{session_id}:Malayalam"), InlineKeyboardButton("Tamil", callback_data=f"amb_lang:{session_id}:Tamil")],
@@ -8643,8 +9412,8 @@ async def auto_movie_callbacks(client: Client, query: CallbackQuery):
             [InlineKeyboardButton("❌ Cancel", callback_data=f"amb_cancel:{session_id}")]
         ]
         return await query.message.edit_text(
-            f"📦 <b>Batch Add Files</b>\n\n"
-            f"🎬 <b>Movie:</b> <code>{html.escape(movie_data.get('title', 'Movie'))}</code> ({movie_data.get('year', '')})\n\n"
+            f"📦 <b>Batch Add Files (Manual)</b>\n\n"
+            f"🎬 <b>Movie:</b> <code>{html.escape(str(bdata.get('title', 'Movie')))}</code> ({bdata.get('year', '')})\n\n"
             "🌐 <b>Step 1: Select Language:</b>",
             reply_markup=InlineKeyboardMarkup(lang_btns),
             parse_mode=enums.ParseMode.HTML
