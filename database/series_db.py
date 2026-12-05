@@ -595,6 +595,7 @@ async def _get_search_candidates(collection, query: str, limit: int = 60) -> lis
     # 1. Exact or Alias Matches
     exact_conds = [
         {"normalized_name": q_norm},
+        {"normalized_title": q_norm},
         {"search_aliases": q_norm},
         {"aliases": q_norm},
         {"generated_aliases": q_norm},
@@ -605,6 +606,7 @@ async def _get_search_candidates(collection, query: str, limit: int = 60) -> lis
     if clean_norm and clean_norm != q_norm:
         exact_conds.extend([
             {"normalized_name": clean_norm},
+            {"normalized_title": clean_norm},
             {"search_aliases": clean_norm},
             {"aliases": clean_norm},
             {"generated_aliases": clean_norm},
@@ -618,6 +620,7 @@ async def _get_search_candidates(collection, query: str, limit: int = 60) -> lis
         if no_and and no_and != q_norm:
             exact_conds.extend([
                 {"normalized_name": no_and},
+                {"normalized_title": no_and},
                 {"search_aliases": no_and},
                 {"aliases": no_and},
                 {"generated_aliases": no_and},
@@ -636,6 +639,14 @@ async def _get_search_candidates(collection, query: str, limit: int = 60) -> lis
                 candidates.append(doc)
     except Exception as e:
         logger.warning(f"[SEARCH CANDIDATE EXACT ERROR] {e}")
+
+    # Short-circuit: if Step 1 already found exact normalized title/name match(es), skip slow Step 2 20-regex scan
+    exact_targets = {t for t in (q_norm, clean_norm) if t}
+    if candidates and any(
+        str(d.get("normalized_title") or d.get("normalized_name") or "").strip().lower() in exact_targets
+        for d in candidates
+    ):
+        return candidates
 
     # 2. Token / Prefix Regex Match (bounded)
     if len(candidates) < limit:
@@ -680,11 +691,20 @@ async def _get_search_candidates(collection, query: str, limit: int = 60) -> lis
     return candidates
 
 
+_SUPER_SEARCH_CACHE: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+
+
 async def search_series(query: str) -> list[dict]:
-    """Smart fuzzy search across series names, scored and deduplicated."""
+    """Smart fuzzy search across series names, scored and deduplicated (with 15s hot cache)."""
     raw_query = str(query or "").strip()
     if not raw_query:
         return []
+
+    cache_k = ("series", raw_query.lower())
+    now_m = time.monotonic()
+    c_entry = _SUPER_SEARCH_CACHE.get(cache_k)
+    if c_entry and (now_m - c_entry[0]) < 15.0:
+        return c_entry[1]
 
     q_norm = normalize_search_text(raw_query)
     if not q_norm:
@@ -747,6 +767,9 @@ async def search_series(query: str) -> list[dict]:
             if len(dedup) == 10:
                 break
 
+    if len(_SUPER_SEARCH_CACHE) > 500:
+        _SUPER_SEARCH_CACHE.clear()
+    _SUPER_SEARCH_CACHE[("series", raw_query.lower())] = (time.monotonic(), dedup)
     return dedup
 
 
@@ -761,13 +784,17 @@ async def save_series_thumbnail(file_id: str):
     try:
         from utils import temp
         temp.GLOBAL_SERIES_THUMBNAIL = file_id
+        temp.GLOBAL_SERIES_THUMBNAIL_LOADED = True
     except Exception:
         pass
 
 async def get_series_thumbnail() -> str | None:
     try:
         from utils import temp
+        if getattr(temp, "GLOBAL_SERIES_THUMBNAIL_LOADED", False):
+            return getattr(temp, "GLOBAL_SERIES_THUMBNAIL", None)
         if getattr(temp, "GLOBAL_SERIES_THUMBNAIL", None):
+            temp.GLOBAL_SERIES_THUMBNAIL_LOADED = True
             return temp.GLOBAL_SERIES_THUMBNAIL
     except Exception:
         pass
@@ -776,6 +803,7 @@ async def get_series_thumbnail() -> str | None:
     try:
         from utils import temp
         temp.GLOBAL_SERIES_THUMBNAIL = fid
+        temp.GLOBAL_SERIES_THUMBNAIL_LOADED = True
     except Exception:
         pass
     return fid
@@ -785,6 +813,7 @@ async def delete_series_thumbnail():
     try:
         from utils import temp
         temp.GLOBAL_SERIES_THUMBNAIL = None
+        temp.GLOBAL_SERIES_THUMBNAIL_LOADED = True
     except Exception:
         pass
 
@@ -1972,10 +2001,16 @@ async def backfill_super_movie_normalized_names() -> int:
 
 
 async def search_super_movies(query: str) -> list[dict]:
-    """Smart fuzzy and alias search across Super Movie records."""
+    """Smart fuzzy and alias search across Super Movie records (with 15s hot cache)."""
     raw_query = str(query or "").strip()
     if not raw_query:
         return []
+
+    cache_k = ("movie", raw_query.lower())
+    now_m = time.monotonic()
+    c_entry = _SUPER_SEARCH_CACHE.get(cache_k)
+    if c_entry and (now_m - c_entry[0]) < 15.0:
+        return c_entry[1]
 
     q_norm = normalize_search_text(raw_query)
     if not q_norm:
@@ -2017,6 +2052,9 @@ async def search_super_movies(query: str) -> list[dict]:
 
     scored_matches.sort(key=lambda x: (x[0], x[1]), reverse=True)
     matched = [cand for score, f_count, cand in scored_matches]
+    if len(_SUPER_SEARCH_CACHE) > 500:
+        _SUPER_SEARCH_CACHE.clear()
+    _SUPER_SEARCH_CACHE[("movie", raw_query.lower())] = (time.monotonic(), matched)
     return matched
 
 
