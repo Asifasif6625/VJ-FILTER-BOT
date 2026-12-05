@@ -156,15 +156,22 @@ async def give_filter(client, message):
         return  # GDBOT is Admin Backend only; never processes group search filters
     user_id = message.from_user.id if message.from_user else (message.sender_chat.id if message.sender_chat else 0)
     
-    # ── Check active wizard session ──
+    # ── Check active wizard session (only block in PM or the exact wizard chat) ──
     from utils import get_wizard_session, temp
-    if get_wizard_session(user_id) is not None:
-        return
-    if (user_id in getattr(temp, "AUTO_SERIES", {}) or 
-        user_id in getattr(temp, "AUTO_MOVIE", {}) or 
-        user_id in getattr(temp, "SERIES_WIZARD", {}) or 
-        user_id in getattr(temp, "AUTO_MOVIE_BATCH", {}) or 
-        getattr(temp, "SETTING_SERIES_THUMB", {}).get(user_id)):
+    msg_cid = message.chat.id if message.chat else 0
+    is_pm_chat = bool(message.chat and message.chat.type == enums.ChatType.PRIVATE)
+    wiz_sess = get_wizard_session(user_id)
+    if wiz_sess is not None:
+        w_cid = wiz_sess.get("chat_id") or (wiz_sess.get("data", {}) if isinstance(wiz_sess.get("data"), dict) else {}).get("chat_id")
+        if is_pm_chat or (w_cid and int(w_cid) == int(msg_cid)):
+            return
+    if is_pm_chat and (
+        user_id in getattr(temp, "AUTO_SERIES", {}) or
+        user_id in getattr(temp, "AUTO_MOVIE", {}) or
+        user_id in getattr(temp, "SERIES_WIZARD", {}) or
+        user_id in getattr(temp, "AUTO_MOVIE_BATCH", {}) or
+        getattr(temp, "SETTING_SERIES_THUMB", {}).get(user_id)
+    ):
         return
 
     if message.chat.id != SUPPORT_CHAT_ID:
@@ -242,15 +249,22 @@ async def pm_text(bot, message):
         logger.info(f"[PM SEARCH SKIP]\nreason=url_or_id\ntext={content}")
         return
     
-    # ── Check active wizard session ──
+    # ── Check active wizard session (only block in PM or the exact wizard chat) ──
     from utils import get_wizard_session, temp
-    if get_wizard_session(user_id) is not None:
-        return
-    if (user_id in getattr(temp, "AUTO_SERIES", {}) or 
-        user_id in getattr(temp, "AUTO_MOVIE", {}) or 
-        user_id in getattr(temp, "SERIES_WIZARD", {}) or 
-        user_id in getattr(temp, "AUTO_MOVIE_BATCH", {}) or 
-        getattr(temp, "SETTING_SERIES_THUMB", {}).get(user_id)):
+    msg_cid = message.chat.id if message.chat else 0
+    is_pm_chat = bool(message.chat and message.chat.type == enums.ChatType.PRIVATE)
+    wiz_sess = get_wizard_session(user_id)
+    if wiz_sess is not None:
+        w_cid = wiz_sess.get("chat_id") or (wiz_sess.get("data", {}) if isinstance(wiz_sess.get("data"), dict) else {}).get("chat_id")
+        if is_pm_chat or (w_cid and int(w_cid) == int(msg_cid)):
+            return
+    if is_pm_chat and (
+        user_id in getattr(temp, "AUTO_SERIES", {}) or
+        user_id in getattr(temp, "AUTO_MOVIE", {}) or
+        user_id in getattr(temp, "SERIES_WIZARD", {}) or
+        user_id in getattr(temp, "AUTO_MOVIE_BATCH", {}) or
+        getattr(temp, "SETTING_SERIES_THUMB", {}).get(user_id)
+    ):
         return
         
     # ── English-only guard ──
@@ -4159,9 +4173,14 @@ async def _send_not_found_or_release_reply(client: Client, message: Message, sea
     rel_info = None
     try:
         from utils import lookup_movie_release_info
-        rel_info = await asyncio.wait_for(lookup_movie_release_info(search), timeout=6.0)
+        rel_info = await asyncio.wait_for(lookup_movie_release_info(search), timeout=7.5)
     except Exception as ex:
-        logger.debug(f"[RELEASE LOOKUP SKIPPED] query={search} err={ex}")
+        logger.warning(f"[RELEASE LOOKUP SKIPPED] query={search} err={ex}")
+
+    logger.info(
+        f"[NOT_FOUND_REPLY] chat={getattr(getattr(message, 'chat', None), 'id', 0)} "
+        f"uid={uid} query={search!r} rel_status={rel_info.get('status') if rel_info else None}"
+    )
 
     if rel_info and rel_info.get("status"):
         st = rel_info["status"]
@@ -4228,24 +4247,39 @@ async def _send_not_found_or_release_reply(client: Client, message: Message, sea
     if is_group:
         if rel_info and "deleted in 3 minutes" not in msg_text:
             msg_text += "\n\n<i>🕐 This message will be deleted in 3 minutes.</i>"
-        from utils import should_use_group_ephemeral, send_ephemeral_group_message, schedule_ephemeral_message_delete
-        if await should_use_group_ephemeral(message.chat.id, uid):
-            ep_msg = await send_ephemeral_group_message(
-                client=client,
-                chat_id=message.chat.id,
-                receiver_user_id=uid,
-                text=msg_text,
-                reply_to_message_id=message.id
-            )
-            if ep_msg and getattr(ep_msg, "id", None):
-                schedule_ephemeral_message_delete(client, message.chat.id, ep_msg.id, uid, delay=180)
-                return
-        sent_msg = await message.reply_text(msg_text, parse_mode=enums.ParseMode.HTML, reply_to_message_id=message.id)
+        try:
+            from utils import should_use_group_ephemeral, send_ephemeral_group_message, schedule_ephemeral_message_delete
+            if await should_use_group_ephemeral(message.chat.id, uid):
+                ep_msg = await send_ephemeral_group_message(
+                    client=client,
+                    chat_id=message.chat.id,
+                    receiver_user_id=uid,
+                    text=msg_text,
+                    reply_to_message_id=message.id
+                )
+                if ep_msg and getattr(ep_msg, "id", None):
+                    schedule_ephemeral_message_delete(client, message.chat.id, ep_msg.id, uid, delay=180)
+                    return
+        except Exception as ep_ex:
+            logger.warning(f"[NOT_FOUND_REPLY EPHEMERAL FALLBACK] chat={message.chat.id} err={ep_ex}")
+
+        sent_msg = None
+        try:
+            sent_msg = await message.reply_text(msg_text, parse_mode=enums.ParseMode.HTML, reply_to_message_id=message.id)
+        except Exception as rep_ex:
+            logger.warning(f"[NOT_FOUND_REPLY TEXT ERR] chat={message.chat.id} err={rep_ex}")
+            try:
+                sent_msg = await client.send_message(message.chat.id, msg_text, parse_mode=enums.ParseMode.HTML)
+            except Exception as send_ex:
+                logger.error(f"[NOT_FOUND_REPLY SEND FALLBACK ERR] chat={message.chat.id} err={send_ex}")
         if sent_msg:
             schedule_filter_message_delete(client, sent_msg.chat.id, sent_msg.id, delay=180)
             schedule_filter_message_delete(client, message.chat.id, message.id, delay=180)
     else:
-        await message.reply_text(msg_text, parse_mode=enums.ParseMode.HTML, reply_to_message_id=message.id)
+        try:
+            await message.reply_text(msg_text, parse_mode=enums.ParseMode.HTML, reply_to_message_id=message.id)
+        except Exception:
+            await client.send_message(message.chat.id, msg_text, parse_mode=enums.ParseMode.HTML)
 
 
 async def auto_filter(client, name, msg, reply_msg=None, ai_search=True, spoll=False):

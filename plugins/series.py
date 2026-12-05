@@ -5743,8 +5743,16 @@ async def _is_in_wizard_session_filter(_, __, message: Message) -> bool:
         return False
     from utils import get_wizard_session, temp
     uid = message.from_user.id
-    if get_wizard_session(uid) is not None:
-        return True
+    msg_cid = message.chat.id if message.chat else 0
+    is_pm = bool(message.chat and message.chat.type == enums.ChatType.PRIVATE)
+
+    sess = get_wizard_session(uid)
+    if sess is not None:
+        w_cid = sess.get("chat_id") or (sess.get("data", {}) if isinstance(sess.get("data"), dict) else {}).get("chat_id")
+        return bool(is_pm or (w_cid and int(w_cid) == int(msg_cid)))
+
+    if not is_pm:
+        return False
     if (uid in getattr(temp, "AUTO_SERIES", {}) or 
         uid in getattr(temp, "AUTO_MOVIE", {}) or 
         uid in getattr(temp, "SERIES_WIZARD", {}) or
@@ -9890,7 +9898,7 @@ async def render_super_movie_direct(client: Client, message: Message, movie: dic
         BUTTON_OWNERS[f"{sent_m.chat.id}-{sent_m_id}"] = real_user_id
         BUTTON_OWNERS[key] = real_user_id
         temp.MOVIE_STATE[f"{sent_m.chat.id}-{sent_m_id}"] = temp.MOVIE_STATE[key]
-    return True
+    return bool(sent_m)
 
 
 async def render_series_direct(client: Client, message: Message, series_doc: dict, reply_msg: Message = None, user_id: int = None, target_chat_id: int = None, fallback_photo_id: str = None) -> bool:
@@ -10048,7 +10056,7 @@ async def render_series_direct(client: Client, message: Message, series_doc: dic
         if key in temp.SERIES_STATE:
             temp.SERIES_STATE[f"{sent_s.chat.id}-{sent_s_id}"] = temp.SERIES_STATE[key]
         logger.info(f"[SERIES OWNER REGISTER] key={sent_s.chat.id}-{sent_s_id} owner={real_user_id}")
-    return True
+    return bool(sent_s)
 
 
 async def is_super_filter_query(query_text: str) -> bool:
