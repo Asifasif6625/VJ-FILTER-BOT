@@ -4330,6 +4330,13 @@ async def auto_filter(client, name, msg, reply_msg=None, ai_search=True, spoll=F
             logger.info(f"[MAIN BOT NORMAL FILTER ROUTE] query='{search}' chat_id={message.chat.id}")
             files, offset, total_results = await get_search_results(message.chat.id, search.lower(), max_results=100, offset=0, filter=True)
             if not files:
+                from utils import strip_search_technical_suffixes
+                base_q = strip_search_technical_suffixes(search)
+                if base_q and base_q.lower() != search.lower() and len(base_q) >= 2:
+                    files, offset, total_results = await get_search_results(message.chat.id, base_q.lower(), max_results=100, offset=0, filter=True)
+                    if files:
+                        search = base_q
+            if not files:
                 await _send_not_found_or_release_reply(client, message, search)
                 return
 
@@ -7663,6 +7670,13 @@ async def child_filter_message_handler(client: Client, message: Message):
     child_u = getattr(getattr(client, "me", None), "username", None) or getattr(temp, "CHILD_U_NAME", "ChildBot")
     logger.info(f"[CHILD BOT NORMAL SEARCH] bot=@{child_u} query='{search}' chat_id={message.chat.id} is_group={is_group}")
     files, offset, total_results = await get_search_results(message.chat.id, search.lower(), max_results=100, offset=0, filter=True)
+    if not files:
+        from utils import strip_search_technical_suffixes
+        base_q = strip_search_technical_suffixes(search)
+        if base_q and base_q.lower() != search.lower() and len(base_q) >= 2:
+            files, offset, total_results = await get_search_results(message.chat.id, base_q.lower(), max_results=100, offset=0, filter=True)
+            if files:
+                search = base_q
     logger.info(f"[CHILD BOT DB RESULTS] bot=@{child_u} query='{search}' total_results={total_results} returned={len(files) if files else 0}")
 
     if not files:
