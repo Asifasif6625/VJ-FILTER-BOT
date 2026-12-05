@@ -65,6 +65,7 @@ class temp(object):
     MOVIE_WIZARD = {}
     SERIES_STATE = {}
     AUTO_SERIES = {}
+    AUTO_SERIES_BATCH = {}
     AUTO_MOVIE = {}
     AUTO_MOVIE_BATCH = {}
     MOVIE_STATE = {}
@@ -77,6 +78,8 @@ class temp(object):
     SETTINGS = {}
     IMDB_CAP = {}
     SERIES_PM_QUALITY_COOLDOWNS = {}
+    AUTO_SEARCH_PICKS = {}
+    UNLINKED_DB_CACHE = {}
     YINDEX_RUNNING = {}
     YINDEX_CANCEL = {}
     YINDEX_SESSIONS = {}
@@ -3662,6 +3665,515 @@ async def search_gagala(text):
     except Exception as e:
         logger.warning(f"[SEARCH GAGALA ERROR] {e}")
     return []
+
+
+_RELEASE_LOOKUP_CACHE: dict[str, tuple[float, dict | None]] = {}
+
+
+def _ddg_extract_snippets(html_text: str) -> list[str]:
+    """Extract clean text snippets (title + body) from DuckDuckGo HTML or Lite pages."""
+    if not html_text:
+        return []
+    snippets = []
+    if BeautifulSoup is not None:
+        try:
+            soup = BeautifulSoup(html_text, "html.parser")
+            # html.duckduckgo.com
+            for res in soup.select(".result"):
+                t_el = res.select_one(".result__title, .result__a")
+                s_el = res.select_one(".result__snippet")
+                t_txt = t_el.get_text(" ", strip=True) if t_el else ""
+                s_txt = s_el.get_text(" ", strip=True) if s_el else ""
+                combined = f"{t_txt} — {s_txt}".strip(" —")
+                if combined:
+                    snippets.append(combined)
+            # lite.duckduckgo.com
+            if not snippets:
+                for el in soup.select(".result-snippet, td.result-snippet"):
+                    txt = el.get_text(" ", strip=True)
+                    if txt:
+                        snippets.append(txt)
+        except Exception:
+            pass
+    if not snippets:
+        cleaned = re.sub(r"<[^>]+>", " ", html_text)
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        if cleaned:
+            snippets.append(cleaned[:4000])
+    return snippets[:10]
+
+
+def _extract_dates_with_context(text: str) -> list[tuple[date, str, str]]:
+    """
+    Find concrete calendar dates inside `text` along with a small surrounding context window.
+    Returns list of (date_obj, pretty_str, context_lower).
+    """
+    months_map = {
+        "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+        "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+        "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+        "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+    }
+    found = []
+    seen = set()
+
+    # 1. "15 August 2026" or "15 Aug 2026"
+    p_dmy = re.compile(r"\b(\d{1,2})\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s*,?\s*(20[1-3]\d)\b", re.I)
+    for m in p_dmy.finditer(text):
+        try:
+            d, mon_s, y = int(m.group(1)), m.group(2).lower(), int(m.group(3))
+            mon = months_map.get(mon_s)
+            if mon:
+                dt = date(y, mon, d)
+                if dt not in seen:
+                    seen.add(dt)
+                    ctx = text[max(0, m.start() - 80):min(len(text), m.end() + 80)].lower()
+                    found.append((dt, dt.strftime("%d %b %Y"), ctx))
+        except Exception:
+            pass
+
+    # 2. "August 15, 2026" or "Aug 15 2026"
+    p_mdy = re.compile(r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})\s*,?\s*(20[1-3]\d)\b", re.I)
+    for m in p_mdy.finditer(text):
+        try:
+            mon_s, d, y = m.group(1).lower(), int(m.group(2)), int(m.group(3))
+            mon = months_map.get(mon_s)
+            if mon:
+                dt = date(y, mon, d)
+                if dt not in seen:
+                    seen.add(dt)
+                    ctx = text[max(0, m.start() - 80):min(len(text), m.end() + 80)].lower()
+                    found.append((dt, dt.strftime("%d %b %Y"), ctx))
+        except Exception:
+            pass
+
+    return found
+
+
+async def lookup_movie_release_info(query: str) -> dict | None:
+    """
+    Use DuckDuckGo search (+ IMDb Suggestion fallback) to check theatrical release status,
+    release date, OTT release date, and OTT platform when a requested movie/series is not in DB.
+    Results are cached in memory for 6 hours. Returns None if nothing reliable is detected.
+    """
+    import time
+    import urllib.parse
+
+    raw_q = str(query or "").strip()
+    clean_q = re.sub(r"\s+", " ", re.sub(r"[^\w\s\-']", " ", raw_q)).strip()
+    if not clean_q or len(clean_q) < 2:
+        return None
+
+    cache_key = clean_q.lower()
+    now_ts = time.time()
+    cached = _RELEASE_LOOKUP_CACHE.get(cache_key)
+    if cached and (now_ts - cached[0]) < 21600:
+        return cached[1]
+
+    async def _fetch_ddg(q_str: str) -> list[str]:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        urls = [
+            f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(q_str)}",
+            f"https://lite.duckduckgo.com/lite/?q={urllib.parse.quote(q_str)}",
+        ]
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4.5)) as session:
+                for u in urls:
+                    try:
+                        async with session.get(u, headers=headers) as resp:
+                            if resp.status == 200:
+                                body = await resp.text()
+                                snips = _ddg_extract_snippets(body)
+                                if snips:
+                                    return snips
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return []
+
+    async def _fetch_imdb_sug(q_str: str) -> dict | None:
+        slug_source = re.sub(r"\b(19\d\d|20\d\d)\b", "", q_str).strip()
+        if not slug_source:
+            slug_source = q_str
+        first_c = re.sub(r"[^a-z0-9]", "", slug_source.lower())
+        if not first_c:
+            return None
+        url = f"https://v3.sg.media-imdb.com/suggestion/{first_c[0]}/{urllib.parse.quote(slug_source.lower())}.json"
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3.5)) as session:
+                async with session.get(url, headers={"User-Agent": "Mozilla/5.0"}) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        items = data.get("d") or []
+                        for item in items:
+                            if item.get("id", "").startswith("tt"):
+                                return item
+        except Exception:
+            pass
+        return None
+
+    rel_snips, ott_snips, imdb_item = await asyncio.gather(
+        _fetch_ddg(f"{clean_q} movie release date"),
+        _fetch_ddg(f"{clean_q} movie OTT release date platform"),
+        _fetch_imdb_sug(clean_q),
+        return_exceptions=True
+    )
+    if isinstance(rel_snips, Exception):
+        rel_snips = []
+    if isinstance(ott_snips, Exception):
+        ott_snips = []
+    if isinstance(imdb_item, Exception):
+        imdb_item = None
+
+    tokens = [t.lower() for t in re.findall(r"[a-zA-Z0-9]{3,}", clean_q) if not re.match(r"^(19|20)\d\d$", t)]
+    def _matches_query(s: str) -> bool:
+        if not tokens:
+            return True
+        sl = s.lower()
+        return any(t in sl for t in tokens)
+
+    rel_filtered = [s for s in (rel_snips or []) if _matches_query(s)]
+    ott_filtered = [s for s in (ott_snips or []) if _matches_query(s)]
+
+    today = datetime.now(pytz.timezone("Asia/Kolkata")).date()
+
+    ott_platforms = [
+        ("JioHotstar", r"\bjio\s*hotstar\b"),
+        ("Disney+ Hotstar", r"\b(?:disney\+?\s*hotstar|hotstar)\b"),
+        ("Amazon Prime Video", r"\b(?:amazon\s*prime(?:\s*video)?|prime\s*video)\b"),
+        ("Netflix", r"\bnetflix\b"),
+        ("SonyLIV", r"\bsony\s*liv\b"),
+        ("ZEE5", r"\bzee\s*5\b"),
+        ("ManoramaMax", r"\bmanorama\s*max\b"),
+        ("Sun NXT", r"\bsun\s*nxt\b"),
+        ("Aha", r"\baha\s*(?:video|ott)?\b"),
+        ("Saina Play", r"\bsaina\s*play\b"),
+        ("Apple TV+", r"\bapple\s*tv\+?\b"),
+        ("Hoichoi", r"\bhoichoi\b"),
+        ("Lionsgate Play", r"\blionsgate\s*play\b"),
+        ("MX Player", r"\bmx\s*player\b"),
+    ]
+
+    ott_kw = r"(?:ott|stream(?:ing)?|digital|netflix|prime|hotstar|sonyliv|zee5|manoramamax|sun\s*nxt|aha|saina)"
+    theatrical_kw = r"(?:theat(?:er|re)|cinema|worldwide|release[sd]?|slated|scheduled|premiere|hit screens)"
+
+    theatrical_future = []
+    theatrical_past = []
+    ott_future = []
+    ott_past = []
+
+    for s in rel_filtered + ott_filtered:
+        for dt, pretty, ctx in _extract_dates_with_context(s):
+            is_ott_ctx = bool(re.search(ott_kw, ctx))
+            if is_ott_ctx:
+                if dt > today:
+                    ott_future.append((dt, pretty))
+                else:
+                    ott_past.append((dt, pretty))
+            elif re.search(theatrical_kw, ctx) or s in rel_filtered:
+                if dt > today:
+                    theatrical_future.append((dt, pretty))
+                else:
+                    theatrical_past.append((dt, pretty))
+
+    ott_platform_found = None
+    ott_blob = " ".join(ott_filtered)
+    for plat_name, plat_rx in ott_platforms:
+        if re.search(plat_rx, ott_blob, re.I):
+            ott_platform_found = plat_name
+            break
+
+    rel_blob_low = " ".join(rel_filtered).lower()
+    ott_blob_low = ott_blob.lower()
+
+    unreleased_signals = bool(re.search(
+        r"\b(not yet released|yet to be released|upcoming\b.{0,20}\b(?:movie|film|series)|slated (?:to|for) release|scheduled (?:to|for) release|in post-production|currently filming|releasing soon|release date announced)\b",
+        rel_blob_low
+    ))
+    ott_unannounced = bool(re.search(
+        r"\b(yet to be announced|not yet released on ott|ott release date.*(?:announced|awaited|soon|tba)|awaiting ott)\b",
+        ott_blob_low
+    ))
+    ott_streaming_now = bool(re.search(
+        r"\b(now streaming|available to stream|streaming now|started streaming|released on ott)\b",
+        ott_blob_low
+    ))
+
+    imdb_year = None
+    display_title = clean_q.title()
+    if isinstance(imdb_item, dict):
+        if imdb_item.get("l"):
+            display_title = str(imdb_item["l"]).strip()
+        if imdb_item.get("y") and str(imdb_item["y"]).isdigit():
+            imdb_year = int(imdb_item["y"])
+
+    theatrical_date_str = None
+    ott_date_str = None
+    status = None
+
+    if theatrical_future:
+        theatrical_future.sort(key=lambda x: x[0])
+        theatrical_date_str = theatrical_future[0][1]
+        status = "not_released"
+    elif imdb_year and imdb_year > today.year and not theatrical_past:
+        theatrical_date_str = str(imdb_year)
+        status = "not_released"
+    elif unreleased_signals and not theatrical_past:
+        status = "not_released"
+    elif ott_future:
+        ott_future.sort(key=lambda x: x[0])
+        ott_date_str = ott_future[0][1]
+        if theatrical_past:
+            theatrical_past.sort(key=lambda x: x[0], reverse=True)
+            theatrical_date_str = theatrical_past[0][1]
+        status = "ott_upcoming"
+    elif theatrical_past:
+        theatrical_past.sort(key=lambda x: x[0], reverse=True)
+        theatrical_date_str = theatrical_past[0][1]
+        if ott_past and not ott_unannounced:
+            ott_past.sort(key=lambda x: x[0], reverse=True)
+            ott_date_str = ott_past[0][1]
+            status = "ott_released"
+        elif ott_streaming_now and ott_platform_found and not ott_unannounced:
+            status = "ott_released"
+        else:
+            status = "ott_upcoming" if (ott_unannounced or ott_platform_found) else "theatrical_only"
+    elif ott_past and not ott_unannounced:
+        ott_past.sort(key=lambda x: x[0], reverse=True)
+        ott_date_str = ott_past[0][1]
+        status = "ott_released"
+    elif ott_unannounced:
+        status = "ott_upcoming"
+
+    result = None
+    if status:
+        result = {
+            "status": status,
+            "title": display_title,
+            "theatrical_date": theatrical_date_str,
+            "ott_date": ott_date_str,
+            "ott_platform": ott_platform_found,
+        }
+
+    if len(_RELEASE_LOOKUP_CACHE) > 2000:
+        _RELEASE_LOOKUP_CACHE.clear()
+    _RELEASE_LOOKUP_CACHE[cache_key] = (now_ts, result)
+    return result
+
+
+def extract_release_title_from_filename(file_name: str, caption: str = "") -> dict | None:
+    """
+    Extract a clean base movie/series title, optional year, and is_series flag
+    from an indexed Telegram file_name/caption for Unlinked DB Releases detection.
+    """
+    raw = str(file_name or caption or "").strip()
+    if not raw:
+        return None
+
+    cleaned = strip_file_prefix_markers(raw)
+    cleaned = re.sub(r"\.(?:mkv|mp4|avi|mov|webm|flv|ts|m4v|srt|ass|sub)$", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"[\._]+", " ", cleaned)
+    cleaned = re.sub(r"[\[\]\{\}]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+
+    # Detect TV/Series markers
+    series_rx = re.compile(
+        r"\b(?:S\d{1,2}\s*[-–]?\s*E\d{1,3}|S\d{1,2}\b|Season\s*\d{1,2}|Episode\s*\d{1,3}|Ep\.?\s*\d{1,3})\b",
+        re.I
+    )
+    m_ser = series_rx.search(cleaned)
+    is_series = bool(m_ser)
+    if m_ser and m_ser.start() >= 2:
+        cleaned = cleaned[:m_ser.start()].strip()
+
+    # Extract standalone release year (prefer last valid year before specs, e.g. "Blade Runner 2049 2017")
+    year = None
+    year_matches = list(re.finditer(r"(?:\(\s*(19\d\d|20[0-3]\d)\s*\)|\b(19\d\d|20[0-3]\d)\b)", cleaned))
+    if year_matches:
+        chosen_y = year_matches[-1]
+        if chosen_y.start() >= 2:
+            year = chosen_y.group(1) or chosen_y.group(2)
+            cleaned = cleaned[:chosen_y.start()].strip()
+
+    # Cut at quality / source / codec / language markers
+    stop_rx = re.compile(
+        r"\b(?:"
+        r"2160p|1080p|720p|480p|360p|240p|4k|8k|uhd|fhd|hd|"
+        r"hdrip|web[\s\-]?dl|web[\s\-]?rip|webdl|webrip|bluray|blu[\s\-]?ray|bdrip|brrip|"
+        r"dvdrip|dvdscr|predvd|camrip|hdcam|hdts|hdtv|telesync|ts|remux|"
+        r"hevc|x264|x265|h264|h265|10bit|aac|ddp|atmos|eac3|ac3|"
+        r"malayalam|tamil|hindi|telugu|kannada|english|bengali|marathi|punjabi|korean|japanese|"
+        r"dual[\s\-]?audio|multi[\s\-]?audio|esub|msub|hs|uncut|extended|complete|hq"
+        r")\b",
+        re.I
+    )
+    m_stop = stop_rx.search(cleaned)
+    if m_stop and m_stop.start() >= 2:
+        cleaned = cleaned[:m_stop.start()].strip()
+
+    # Strip trailing separators/brackets
+    cleaned = re.sub(r"[\-\:\(\)\[\]\|•★]+$", "", cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    if len(cleaned) < 2 or not re.search(r"[A-Za-z]", cleaned):
+        return None
+    if cleaned.lower() in {"file", "video", "movie", "series", "episode", "unknown", "sample", "trailer"}:
+        return None
+
+    norm_title = re.sub(r"[^a-z0-9]+", " ", cleaned.lower()).strip()
+    if len(norm_title) < 2:
+        return None
+
+    return {
+        "title": cleaned,
+        "norm_title": norm_title,
+        "year": year,
+        "is_series": is_series,
+    }
+
+
+async def search_title_candidates(query: str, media_type: str = "all", limit: int = 8) -> list[dict]:
+    """
+    Search IMDb Suggestion API and TMDB Public Search concurrently by title (and optional year).
+    Returns up to `limit` deduplicated candidates with `target` ready for Auto Movie / Auto Series Add.
+    """
+    import urllib.parse
+
+    raw_q = str(query or "").strip()
+    if not raw_q or len(raw_q) < 2:
+        return []
+
+    target_year = None
+    ym = re.search(r"\b(19\d\d|20[0-3]\d)\b", raw_q)
+    if ym:
+        target_year = ym.group(1)
+        clean_title = re.sub(r"\b(19\d\d|20[0-3]\d)\b", " ", raw_q).strip()
+    else:
+        clean_title = raw_q
+
+    clean_title = re.sub(r"[\._\-\:\+\[\]\(\)\{\}\#\@\*\&]+", " ", clean_title)
+    clean_title = re.sub(r"\s+", " ", clean_title).strip()
+    if not clean_title:
+        clean_title = raw_q
+
+    clean_slug = re.sub(r"[^a-zA-Z0-9]+", "_", clean_title.lower()).strip("_")
+
+    async def _fetch_imdb_candidates() -> list[dict]:
+        if not clean_slug:
+            return []
+        first_ch = clean_slug[0]
+        urls = [
+            f"https://v3.sg.media-imdb.com/suggestion/titles/{first_ch}/{clean_slug}.json",
+            f"https://v3.sg.media-imdb.com/suggestion/{first_ch}/{urllib.parse.quote(clean_title.lower())}.json",
+        ]
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        out = []
+        try:
+            timeout = aiohttp.ClientTimeout(total=5.0, connect=2.0, sock_read=3.0)
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                for u in urls:
+                    try:
+                        async with session.get(u) as resp:
+                            if resp.status == 200:
+                                data = await resp.json(content_type=None)
+                                items = data.get("d") or []
+                                for it in items:
+                                    tid = str(it.get("id") or "").strip()
+                                    if not re.match(r"^tt\d{5,12}$", tid, re.I):
+                                        continue
+                                    t_title = str(it.get("l") or "").strip()
+                                    if not t_title:
+                                        continue
+                                    q_type = str(it.get("qid") or it.get("q") or "").lower()
+                                    if any(skip in q_type for skip in ("game", "podcast", "musicvideo")):
+                                        continue
+                                    is_tv = any(k in q_type for k in ("tvseries", "tvminiseries", "tv series", "mini-series", "tv", "series"))
+                                    y_val = str(it.get("y") or "").strip()
+                                    out.append({
+                                        "title": t_title,
+                                        "year": y_val if y_val.isdigit() else "",
+                                        "is_tv": is_tv,
+                                        "target": tid.lower(),
+                                        "source": "IMDb",
+                                    })
+                                if out:
+                                    break
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return out
+
+    async def _fetch_tmdb_candidates() -> list[dict]:
+        out = []
+        try:
+            res = await asyncio.wait_for(get_public_tmdb_poster(clean_title, bulk=True), timeout=7.0)
+            if isinstance(res, list):
+                for it in res:
+                    rel_url = str(it.get("rel_url") or "").strip()
+                    t_title = str(it.get("title") or "").strip()
+                    if not t_title or not rel_url:
+                        continue
+                    if "/movie/" not in rel_url and "/tv/" not in rel_url:
+                        continue
+                    is_tv = "/tv/" in rel_url or "tv" in str(it.get("kind") or "").lower()
+                    y_val = str(it.get("year") or "").strip()
+                    full_url = f"https://www.themoviedb.org{rel_url}" if rel_url.startswith("/") else rel_url
+                    out.append({
+                        "title": t_title,
+                        "year": y_val if y_val.isdigit() else "",
+                        "is_tv": is_tv,
+                        "target": full_url,
+                        "source": "TMDB",
+                    })
+        except Exception:
+            pass
+        return out
+
+    imdb_res, tmdb_res = await asyncio.gather(
+        _fetch_imdb_candidates(),
+        _fetch_tmdb_candidates(),
+        return_exceptions=True
+    )
+    if isinstance(imdb_res, Exception):
+        imdb_res = []
+    if isinstance(tmdb_res, Exception):
+        tmdb_res = []
+
+    merged = []
+    seen = set()
+    for idx, item in enumerate((imdb_res or []) + (tmdb_res or [])):
+        key_title = re.sub(r"[^a-z0-9]+", "", item["title"].lower())
+        dedup_key = (key_title, item["year"], item["is_tv"])
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        item["_rank"] = idx
+        merged.append(item)
+
+    if media_type in ("movie", "tv"):
+        want_tv = (media_type == "tv")
+        merged.sort(key=lambda c: (
+            0 if c["is_tv"] == want_tv else 1,
+            0 if (target_year and c["year"] == target_year) else 1,
+            c["_rank"],
+        ))
+    elif target_year:
+        merged.sort(key=lambda c: (
+            0 if c["year"] == target_year else 1,
+            c["_rank"],
+        ))
+
+    for c in merged:
+        c.pop("_rank", None)
+    return merged[:limit]
 
 async def get_settings(group_id):
     settings = await db.get_settings(group_id)
