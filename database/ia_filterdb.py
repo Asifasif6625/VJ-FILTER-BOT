@@ -240,20 +240,36 @@ _SEARCH_CACHE_TTL = 60  # seconds
 
 def _sync_search_worker(query: str, offset: int, max_results: int):
     clean_query = query.strip()
-    if not clean_query:
-        raw_pattern = '.'
-    else:
-        words = [re.escape(w) for w in clean_query.split() if w]
-        if len(words) == 1:
-            raw_pattern = r'(\b|[\.\+\-_])' + words[0] + r'(\b|[\.\+\-_])'
-        else:
-            raw_pattern = r'.*[\s\.\+\-_]'.join(words)
-    try:
-        regex = re.compile(raw_pattern, flags=re.IGNORECASE)
-    except Exception:
-        regex = re.compile(re.escape(clean_query), flags=re.IGNORECASE)
 
-    filter_criteria = {'file_name': regex}
+    def _compile_word_regex(word: str):
+        esc = re.escape(word)
+        if len(word) <= 1:
+            pat = r'(?:\b|[\.\+\-_])' + esc + r'(?:\b|[\.\+\-_])'
+        else:
+            pat = r'(?:\b|[\.\+\-_]|(?<=\d))' + esc + r'(?:\b|[\.\+\-_])'
+        try:
+            return re.compile(pat, flags=re.IGNORECASE)
+        except Exception:
+            return re.compile(esc, flags=re.IGNORECASE)
+
+    def _build_criteria(q_str: str):
+        if not q_str:
+            dot_reg = re.compile('.')
+            return {'$or': [{'file_name': dot_reg}, {'caption': dot_reg}]} if USE_CAPTION_FILTER else {'file_name': dot_reg}
+        words = [w for w in q_str.split() if w]
+        if not words:
+            dot_reg = re.compile('.')
+            return {'file_name': dot_reg}
+        clauses = []
+        for w in words:
+            w_reg = _compile_word_regex(w)
+            if USE_CAPTION_FILTER:
+                clauses.append({'$or': [{'file_name': w_reg}, {'caption': w_reg}]})
+            else:
+                clauses.append({'file_name': w_reg})
+        return clauses[0] if len(clauses) == 1 else {'$and': clauses}
+
+    filter_criteria = _build_criteria(clean_query)
     projection = {
         "_id": 1, "file_id": 1, "file_name": 1, "file_size": 1,
         "caption": 1, "chat_id": 1, "message_id": 1, "bot_file_map": 1, "file_type": 1
@@ -273,9 +289,11 @@ def _sync_search_worker(query: str, offset: int, max_results: int):
         for f in cursor:
             files.append(f)
 
-    # Fast total estimation: if returned files < max_results, total is exact without scanning the whole DB
+    # Fast total estimation: avoid full-collection unindexed regex count_documents when max_results >= 50
     if len(files) < max_results:
         total_results = offset + len(files)
+    elif max_results >= 50:
+        total_results = offset + len(files) + 1
     else:
         try:
             total_results = col.count_documents(filter_criteria)
@@ -287,12 +305,10 @@ def _sync_search_worker(query: str, offset: int, max_results: int):
     # Fallback search if no results and query contains punctuation or apostrophe (e.g. Butcher's vs Butchers)
     if not files and clean_query and any(c in clean_query for c in ("'", "’", "-", ":", ".")):
         alt_query = re.sub(r"['’\-:\.]+", " ", clean_query).strip()
-        alt_words = [re.escape(w) for w in alt_query.split() if len(w) > 1]
+        alt_words = [w for w in alt_query.split() if len(w) > 1]
         if alt_words:
-            alt_pattern = r'.*[\s\.\+\-_]'.join(alt_words)
             try:
-                alt_regex = re.compile(alt_pattern, flags=re.IGNORECASE)
-                alt_filter = {'file_name': alt_regex}
+                alt_filter = _build_criteria(" ".join(alt_words))
                 if MULTIPLE_DATABASE:
                     alt_cur1 = col.find(alt_filter, projection).sort('$natural', -1).skip(offset).limit(max_results)
                     for f in alt_cur1:
@@ -307,6 +323,8 @@ def _sync_search_worker(query: str, offset: int, max_results: int):
                         files.append(f)
                 if len(files) < max_results:
                     total_results = offset + len(files)
+                elif max_results >= 50:
+                    total_results = offset + len(files) + 1
                 else:
                     total_results = col.count_documents(alt_filter)
                     if MULTIPLE_DATABASE:
