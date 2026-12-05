@@ -303,12 +303,12 @@ def _sync_search_worker(query: str, offset: int, max_results: int):
     filter_criteria = _build_criteria(clean_query, substring=False)
     files, seen_fids = _run_find(filter_criteria)
 
-    # Substring fallback/top-up across BOTH file_name and caption when fewer than max_results matched
+    # Substring fallback/top-up across BOTH file_name and caption when Pass 1 results are sparse (< 10)
     # (finds e.g. getme in getme_filename, mkv in MovieMkv, 1080pHEVC, URLs)
-    if clean_query and len(files) < max_results and all(len(w) >= 3 for w in clean_query.split()):
+    if clean_query and len(files) < 10 and all(len(w) >= 3 for w in clean_query.split()):
         sub_criteria = _build_criteria(clean_query, substring=True)
         files, seen_fids = _run_find(sub_criteria, existing=files, seen_fids=seen_fids)
-        if files and not len(files) < max_results:
+        if files and len(files) >= max_results:
             filter_criteria = sub_criteria
     elif not files and clean_query:
         sub_criteria = _build_criteria(clean_query, substring=True)
@@ -404,7 +404,7 @@ async def get_bad_files(query, file_type=None, use_filter=False):
 
     return files, total_results
 
-async def get_file_details(query):
+def _sync_get_file_details(query):
     doc = col.find_one({'file_id': query})
     if not doc and MULTIPLE_DATABASE:
         doc = sec_col.find_one({'file_id': query})
@@ -416,23 +416,26 @@ async def get_file_details(query):
         doc = sec_col.find_one(q)
     return doc
 
-async def get_bulk_file_details(file_ids: list[str]) -> dict[str, dict]:
-    """
-    Bulk preloads file details for a list of file IDs in a single query.
-    Returns a dict mapping file_id -> file document.
-    """
-    if not file_ids:
-        return {}
+
+async def get_file_details(query):
+    return await asyncio.to_thread(_sync_get_file_details, query)
+
+
+def _sync_get_bulk_file_details(file_ids: list[str]) -> dict[str, dict]:
     file_map = {}
     q = {"$or": [{"file_id": {"$in": file_ids}}, {"file_ids": {"$in": file_ids}}]}
-    for doc in col.find(q):
+    proj = {
+        "_id": 1, "file_id": 1, "file_ids": 1, "file_name": 1, "file_size": 1,
+        "caption": 1, "chat_id": 1, "message_id": 1, "bot_file_map": 1, "file_type": 1
+    }
+    for doc in col.find(q, proj):
         fid = doc.get("file_id")
         if fid:
             file_map[fid] = doc
         for f in doc.get("file_ids", []):
             file_map[f] = doc
     if MULTIPLE_DATABASE:
-        for doc in sec_col.find(q):
+        for doc in sec_col.find(q, proj):
             fid = doc.get("file_id")
             if fid and fid not in file_map:
                 file_map[fid] = doc
@@ -440,6 +443,16 @@ async def get_bulk_file_details(file_ids: list[str]) -> dict[str, dict]:
                 if f not in file_map:
                     file_map[f] = doc
     return file_map
+
+
+async def get_bulk_file_details(file_ids: list[str]) -> dict[str, dict]:
+    """
+    Bulk preloads file details for a list of file IDs in a single non-blocking thread query.
+    Returns a dict mapping file_id -> file document.
+    """
+    if not file_ids:
+        return {}
+    return await asyncio.to_thread(_sync_get_bulk_file_details, list(file_ids))
     if MULTIPLE_DATABASE:
         for doc in sec_col.find(q):
             fid = doc.get("file_id")
