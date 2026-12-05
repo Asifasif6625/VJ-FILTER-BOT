@@ -5762,13 +5762,20 @@ async def cmd_cancel(client: Client, message: Message):
 # ─── TEXT HANDLER — WIZARD STEPS ─────────────────────────────────────────────
 # ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ 
 
-async def _is_in_wizard_session_filter(_, __, message: Message) -> bool:
+async def _is_in_wizard_session_filter(_, client, message: Message) -> bool:
     if not message.from_user:
         return False
-    from utils import get_wizard_session, temp
+    from utils import get_wizard_session, is_gdbot_client, temp
     uid = message.from_user.id
     msg_cid = message.chat.id if message.chat else 0
     is_pm = bool(message.chat and message.chat.type == enums.ChatType.PRIVATE)
+
+    if is_pm and getattr(temp, "SETTING_SERIES_THUMB", {}).get(uid):
+        return True
+
+    # /series wizards run exclusively on GDBOT; never let GDBOT wizard state block Delivery Bot searches
+    if not is_gdbot_client(client):
+        return False
 
     sess = get_wizard_session(uid)
     if sess is not None:
@@ -10230,7 +10237,7 @@ async def process_unified_filter_search(client: Client, message: Message, query_
         sent_sug_id = _eff_msg_id(sent_sug)
         BUTTON_OWNERS[f"{sent_sug.chat.id}-{sent_sug_id}"] = real_user_id
         BUTTON_OWNERS[key] = real_user_id
-    return True
+    return bool(sent_sug)
 
 
 @Client.on_callback_query(filters.regex(r"^sug_mov#"), group=-15)
