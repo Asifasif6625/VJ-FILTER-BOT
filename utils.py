@@ -3703,9 +3703,35 @@ def _ddg_extract_snippets(html_text: str) -> list[str]:
     return snippets[:10]
 
 
-def _extract_dates_with_context(text: str) -> list[tuple[date, str, str]]:
+def _rss_extract_snippets(xml_text: str) -> list[tuple[str, int | None]]:
+    """Extract (snippet_text, pub_year) pairs from Bing/Google News RSS XML."""
+    if not xml_text:
+        return []
+    import xml.etree.ElementTree as ET
+    import html as _html
+    out = []
+    try:
+        root = ET.fromstring(xml_text)
+        for item in root.findall(".//item")[:12]:
+            t_txt = _html.unescape(item.findtext("title") or "").strip()
+            d_raw = _html.unescape(item.findtext("description") or "")
+            d_txt = re.sub(r"<[^>]+>", " ", d_raw)
+            d_txt = re.sub(r"\s+", " ", d_txt).strip()
+            pub_raw = item.findtext("pubDate") or ""
+            ym = re.search(r"\b(20[1-3]\d)\b", pub_raw)
+            pub_year = int(ym.group(1)) if ym else None
+            combined = f"{t_txt} — {d_txt}".strip(" —") if d_txt and d_txt.lower() != t_txt.lower() else t_txt
+            if combined:
+                out.append((combined, pub_year))
+    except Exception:
+        pass
+    return out
+
+
+def _extract_dates_with_context(text: str, default_year: int | None = None) -> list[tuple[date, str, str]]:
     """
     Find concrete calendar dates inside `text` along with a small surrounding context window.
+    When `default_year` is provided, also matches month+day dates without explicit year (e.g. "December 4").
     Returns list of (date_obj, pretty_str, context_lower).
     """
     months_map = {
@@ -3716,6 +3742,10 @@ def _extract_dates_with_context(text: str) -> list[tuple[date, str, str]]:
     }
     found = []
     seen = set()
+    used_spans = []
+
+    def _overlaps(s: int, e: int) -> bool:
+        return any(not (e <= us or s >= ue) for us, ue in used_spans)
 
     # 1. "15 August 2026" or "15 Aug 2026"
     p_dmy = re.compile(r"\b(\d{1,2})\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s*,?\s*(20[1-3]\d)\b", re.I)
@@ -3725,6 +3755,7 @@ def _extract_dates_with_context(text: str) -> list[tuple[date, str, str]]:
             mon = months_map.get(mon_s)
             if mon:
                 dt = date(y, mon, d)
+                used_spans.append((m.start(), m.end()))
                 if dt not in seen:
                     seen.add(dt)
                     ctx = text[max(0, m.start() - 80):min(len(text), m.end() + 80)].lower()
@@ -3740,6 +3771,7 @@ def _extract_dates_with_context(text: str) -> list[tuple[date, str, str]]:
             mon = months_map.get(mon_s)
             if mon:
                 dt = date(y, mon, d)
+                used_spans.append((m.start(), m.end()))
                 if dt not in seen:
                     seen.add(dt)
                     ctx = text[max(0, m.start() - 80):min(len(text), m.end() + 80)].lower()
@@ -3747,13 +3779,50 @@ def _extract_dates_with_context(text: str) -> list[tuple[date, str, str]]:
         except Exception:
             pass
 
+    # 3. Yearless "December 4" or "4 December" when default_year (e.g. RSS pubDate year) is known
+    if default_year:
+        p_md = re.compile(r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})\b", re.I)
+        for m in p_md.finditer(text):
+            if _overlaps(m.start(), m.end()):
+                continue
+            try:
+                mon_s, d = m.group(1).lower(), int(m.group(2))
+                mon = months_map.get(mon_s)
+                if mon and 1 <= d <= 31:
+                    dt = date(default_year, mon, d)
+                    used_spans.append((m.start(), m.end()))
+                    if dt not in seen:
+                        seen.add(dt)
+                        ctx = text[max(0, m.start() - 80):min(len(text), m.end() + 80)].lower()
+                        found.append((dt, dt.strftime("%d %b %Y"), ctx))
+            except Exception:
+                pass
+
+        p_dm = re.compile(r"\b(\d{1,2})\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b", re.I)
+        for m in p_dm.finditer(text):
+            if _overlaps(m.start(), m.end()):
+                continue
+            try:
+                d, mon_s = int(m.group(1)), m.group(2).lower()
+                mon = months_map.get(mon_s)
+                if mon and 1 <= d <= 31:
+                    dt = date(default_year, mon, d)
+                    used_spans.append((m.start(), m.end()))
+                    if dt not in seen:
+                        seen.add(dt)
+                        ctx = text[max(0, m.start() - 80):min(len(text), m.end() + 80)].lower()
+                        found.append((dt, dt.strftime("%d %b %Y"), ctx))
+            except Exception:
+                pass
+
     return found
 
 
 async def lookup_movie_release_info(query: str) -> dict | None:
     """
-    Use DuckDuckGo search (+ IMDb Suggestion fallback) to check theatrical release status,
-    release date, OTT release date, and OTT platform when a requested movie/series is not in DB.
+    Use Bing News RSS, Google News RSS, IMDb Suggestion API, TMDB Public Search,
+    and DuckDuckGo fallback to check theatrical release status, release date,
+    OTT release date, and OTT platform when a requested movie/series is not in DB.
     Results are cached in memory for 6 hours. Returns None if nothing reliable is detected.
     """
     import time
@@ -3770,18 +3839,29 @@ async def lookup_movie_release_info(query: str) -> dict | None:
     if cached and (now_ts - cached[0]) < 21600:
         return cached[1]
 
-    async def _fetch_ddg(q_str: str) -> list[str]:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-        }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    async def _fetch_rss(url: str) -> list[tuple[str, int | None]]:
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4.5)) as session:
+                async with session.get(url, headers=headers) as resp:
+                    if resp.status == 200:
+                        body = await resp.text()
+                        return _rss_extract_snippets(body)
+        except Exception:
+            pass
+        return []
+
+    async def _fetch_ddg(q_str: str) -> list[tuple[str, int | None]]:
         urls = [
             f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(q_str)}",
             f"https://lite.duckduckgo.com/lite/?q={urllib.parse.quote(q_str)}",
         ]
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4.5)) as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3.5)) as session:
                 for u in urls:
                     try:
                         async with session.get(u, headers=headers) as resp:
@@ -3789,7 +3869,7 @@ async def lookup_movie_release_info(query: str) -> dict | None:
                                 body = await resp.text()
                                 snips = _ddg_extract_snippets(body)
                                 if snips:
-                                    return snips
+                                    return [(s, None) for s in snips]
                     except Exception:
                         continue
         except Exception:
@@ -3817,28 +3897,75 @@ async def lookup_movie_release_info(query: str) -> dict | None:
             pass
         return None
 
-    rel_snips, ott_snips, imdb_item = await asyncio.gather(
-        _fetch_ddg(f"{clean_q} movie release date"),
-        _fetch_ddg(f"{clean_q} movie OTT release date platform"),
+    async def _fetch_tmdb_sug(q_str: str) -> dict | None:
+        try:
+            res = await asyncio.wait_for(get_public_tmdb_poster(q_str, bulk=True), timeout=4.5)
+            if isinstance(res, list) and res:
+                return dict(res[0])
+        except Exception:
+            pass
+        return None
+
+    bing_rel_url = f"https://www.bing.com/news/search?q={urllib.parse.quote(clean_q + ' movie release date')}&format=rss"
+    bing_ott_url = f"https://www.bing.com/news/search?q={urllib.parse.quote(clean_q + ' OTT release date')}&format=rss"
+    gnews_url = f"https://news.google.com/rss/search?q={urllib.parse.quote(clean_q + ' movie release OTT')}&hl=en-IN&gl=IN&ceid=IN:en"
+
+    bing_rel, bing_ott, gnews_snips, imdb_item, tmdb_item = await asyncio.gather(
+        _fetch_rss(bing_rel_url),
+        _fetch_rss(bing_ott_url),
+        _fetch_rss(gnews_url),
         _fetch_imdb_sug(clean_q),
+        _fetch_tmdb_sug(clean_q),
         return_exceptions=True
     )
-    if isinstance(rel_snips, Exception):
-        rel_snips = []
-    if isinstance(ott_snips, Exception):
-        ott_snips = []
+    if isinstance(bing_rel, Exception):
+        bing_rel = []
+    if isinstance(bing_ott, Exception):
+        bing_ott = []
+    if isinstance(gnews_snips, Exception):
+        gnews_snips = []
     if isinstance(imdb_item, Exception):
         imdb_item = None
+    if isinstance(tmdb_item, Exception):
+        tmdb_item = None
+
+    rel_snips = list(bing_rel or [])
+    ott_snips = list(bing_ott or []) + list(gnews_snips or [])
+
+    if not rel_snips and not ott_snips:
+        ddg_rel, ddg_ott = await asyncio.gather(
+            _fetch_ddg(f"{clean_q} movie release date"),
+            _fetch_ddg(f"{clean_q} movie OTT release date platform"),
+            return_exceptions=True
+        )
+        if not isinstance(ddg_rel, Exception):
+            rel_snips.extend(ddg_rel or [])
+        if not isinstance(ddg_ott, Exception):
+            ott_snips.extend(ddg_ott or [])
 
     tokens = [t.lower() for t in re.findall(r"[a-zA-Z0-9]{3,}", clean_q) if not re.match(r"^(19|20)\d\d$", t)]
+    phrase_low = re.sub(r"\s+", " ", clean_q.lower()).strip()
+
     def _matches_query(s: str) -> bool:
         if not tokens:
             return True
         sl = s.lower()
-        return any(t in sl for t in tokens)
+        if phrase_low in sl:
+            return True
+        if len(tokens) == 1:
+            return tokens[0] in sl
+        matched_cnt = sum(1 for t in tokens if t in sl)
+        req_cnt = len(tokens) if len(tokens) <= 2 else (len(tokens) - 1)
+        return matched_cnt >= req_cnt
 
-    rel_filtered = [s for s in (rel_snips or []) if _matches_query(s)]
-    ott_filtered = [s for s in (ott_snips or []) if _matches_query(s)]
+    rel_filtered = [(s, py) for (s, py) in rel_snips if _matches_query(s)]
+    ott_filtered = [(s, py) for (s, py) in ott_snips if _matches_query(s)]
+
+    # Inject TMDB search release date snippet if title matches
+    if isinstance(tmdb_item, dict) and tmdb_item.get("release_date"):
+        t_title = str(tmdb_item.get("title") or "")
+        if _matches_query(t_title):
+            rel_filtered.append((f"{t_title} theatrical release date {tmdb_item['release_date']}", None))
 
     today = datetime.now(pytz.timezone("Asia/Kolkata")).date()
 
@@ -3859,58 +3986,63 @@ async def lookup_movie_release_info(query: str) -> dict | None:
         ("MX Player", r"\bmx\s*player\b"),
     ]
 
-    ott_kw = r"(?:ott|stream(?:ing)?|digital|netflix|prime|hotstar|sonyliv|zee5|manoramamax|sun\s*nxt|aha|saina)"
-    theatrical_kw = r"(?:theat(?:er|re)|cinema|worldwide|release[sd]?|slated|scheduled|premiere|hit screens)"
+    ott_kw = r"(?:ott|stream(?:ing)?|digital|premiere|debut|netflix|prime|hotstar|sony\s*liv|zee\s*5|manoramamax|sun\s*nxt|aha|saina)"
+    theatrical_kw = r"(?:theat(?:er|re)|cinema|worldwide|release[sd]?|slated|scheduled|hit screens|box\s*office)"
 
     theatrical_future = []
     theatrical_past = []
     ott_future = []
     ott_past = []
 
-    for s in rel_filtered + ott_filtered:
-        for dt, pretty, ctx in _extract_dates_with_context(s):
+    for s, py in rel_filtered + ott_filtered:
+        is_rel_src = any(rs == s for rs, _ in rel_filtered)
+        for dt, pretty, ctx in _extract_dates_with_context(s, default_year=py):
             is_ott_ctx = bool(re.search(ott_kw, ctx))
             if is_ott_ctx:
                 if dt > today:
                     ott_future.append((dt, pretty))
                 else:
                     ott_past.append((dt, pretty))
-            elif re.search(theatrical_kw, ctx) or s in rel_filtered:
+            elif re.search(theatrical_kw, ctx) or is_rel_src:
                 if dt > today:
                     theatrical_future.append((dt, pretty))
                 else:
                     theatrical_past.append((dt, pretty))
 
     ott_platform_found = None
-    ott_blob = " ".join(ott_filtered)
-    for plat_name, plat_rx in ott_platforms:
-        if re.search(plat_rx, ott_blob, re.I):
-            ott_platform_found = plat_name
-            break
+    plat_scores: dict[str, int] = {}
+    roundup_rx = re.compile(r"\b(\d+\s+new\s+movies|ott\s+releases\s+(?:this\s+week|december|january|february|march|april|may|june|july|august|september|october|november)|and\s+more\s+on)\b", re.I)
+    for s, _ in (ott_filtered + rel_filtered):
+        weight = 1 if roundup_rx.search(s) else 3
+        for plat_name, plat_rx in ott_platforms:
+            if re.search(plat_rx, s, re.I):
+                plat_scores[plat_name] = plat_scores.get(plat_name, 0) + weight
+    if plat_scores:
+        ott_platform_found = max(plat_scores.items(), key=lambda kv: kv[1])[0]
 
-    rel_blob_low = " ".join(rel_filtered).lower()
-    ott_blob_low = ott_blob.lower()
+    all_snips_low = [s.lower() for s, _ in (rel_filtered + ott_filtered)]
 
-    unreleased_signals = bool(re.search(
-        r"\b(not yet released|yet to be released|upcoming\b.{0,20}\b(?:movie|film|series)|slated (?:to|for) release|scheduled (?:to|for) release|in post-production|currently filming|releasing soon|release date announced)\b",
-        rel_blob_low
-    ))
-    ott_unannounced = bool(re.search(
-        r"\b(yet to be announced|not yet released on ott|ott release date.*(?:announced|awaited|soon|tba)|awaiting ott)\b",
-        ott_blob_low
-    ))
-    ott_streaming_now = bool(re.search(
-        r"\b(now streaming|available to stream|streaming now|started streaming|released on ott)\b",
-        ott_blob_low
-    ))
+    unreleased_signals = any(re.search(
+        r"\b(not yet released|yet to be released|upcoming\b[^.!?\n]{0,20}\b(?:movie|film|series)|slated (?:to|for) release|scheduled (?:to|for) release|in post-production|currently filming|releasing soon|hits theatres)\b",
+        sl
+    ) for sl in all_snips_low)
+    ott_unannounced = any(re.search(
+        r"\b(yet to be announced|not yet released on ott|awaiting ott|ott release date[^.!?\n]{0,30}\b(?:awaited|soon|tba|yet to be))\b",
+        sl
+    ) for sl in all_snips_low)
+    ott_streaming_now = any(re.search(
+        r"\b(now streaming|available to stream|streaming now|started streaming|released on ott|makes its [^.!?\n]{0,25} debut on|to premiere [^.!?\n]{0,25} on)\b",
+        sl
+    ) for sl in all_snips_low)
 
     imdb_year = None
     display_title = clean_q.title()
     if isinstance(imdb_item, dict):
-        if imdb_item.get("l"):
-            display_title = str(imdb_item["l"]).strip()
-        if imdb_item.get("y") and str(imdb_item["y"]).isdigit():
-            imdb_year = int(imdb_item["y"])
+        im_title = str(imdb_item.get("l") or "").strip()
+        if im_title and _matches_query(im_title):
+            display_title = im_title
+            if imdb_item.get("y") and str(imdb_item["y"]).isdigit():
+                imdb_year = int(imdb_item["y"])
 
     theatrical_date_str = None
     ott_date_str = None
@@ -3923,8 +4055,6 @@ async def lookup_movie_release_info(query: str) -> dict | None:
     elif imdb_year and imdb_year > today.year and not theatrical_past:
         theatrical_date_str = str(imdb_year)
         status = "not_released"
-    elif unreleased_signals and not theatrical_past:
-        status = "not_released"
     elif ott_future:
         ott_future.sort(key=lambda x: x[0])
         ott_date_str = ott_future[0][1]
@@ -3932,22 +4062,25 @@ async def lookup_movie_release_info(query: str) -> dict | None:
             theatrical_past.sort(key=lambda x: x[0], reverse=True)
             theatrical_date_str = theatrical_past[0][1]
         status = "ott_upcoming"
-    elif theatrical_past:
-        theatrical_past.sort(key=lambda x: x[0], reverse=True)
-        theatrical_date_str = theatrical_past[0][1]
-        if ott_past and not ott_unannounced:
-            ott_past.sort(key=lambda x: x[0], reverse=True)
-            ott_date_str = ott_past[0][1]
-            status = "ott_released"
-        elif ott_streaming_now and ott_platform_found and not ott_unannounced:
-            status = "ott_released"
-        else:
-            status = "ott_upcoming" if (ott_unannounced or ott_platform_found) else "theatrical_only"
     elif ott_past and not ott_unannounced:
         ott_past.sort(key=lambda x: x[0], reverse=True)
         ott_date_str = ott_past[0][1]
+        if theatrical_past:
+            theatrical_past.sort(key=lambda x: x[0], reverse=True)
+            theatrical_date_str = theatrical_past[0][1]
         status = "ott_released"
-    elif ott_unannounced:
+    elif ott_streaming_now and ott_platform_found and not ott_unannounced:
+        if theatrical_past:
+            theatrical_past.sort(key=lambda x: x[0], reverse=True)
+            theatrical_date_str = theatrical_past[0][1]
+        status = "ott_released"
+    elif unreleased_signals and not theatrical_past:
+        status = "not_released"
+    elif theatrical_past:
+        theatrical_past.sort(key=lambda x: x[0], reverse=True)
+        theatrical_date_str = theatrical_past[0][1]
+        status = "ott_upcoming" if (ott_unannounced or ott_platform_found) else "theatrical_only"
+    elif ott_unannounced or ott_platform_found:
         status = "ott_upcoming"
 
     result = None
