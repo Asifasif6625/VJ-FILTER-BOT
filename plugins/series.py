@@ -10067,12 +10067,21 @@ async def is_super_filter_query(query_text: str) -> bool:
     if not q:
         return False
     from database.series_db import search_super_movies, search_series
+    from utils import strip_search_technical_suffixes
     clean_q = clean_series_title(q)
     super_movies, series_list = await asyncio.gather(
         search_super_movies(q),
         search_series(clean_q)
     )
     valid_movies = [m for m in super_movies if m.get("file_ids") or m.get("coming_soon") or m.get("status") == "coming_soon"]
+    if (len(valid_movies) + len(series_list)) == 0:
+        stripped_q = strip_search_technical_suffixes(q)
+        if stripped_q and stripped_q.lower() != q.lower() and len(stripped_q) >= 2:
+            super_movies, series_list = await asyncio.gather(
+                search_super_movies(stripped_q),
+                search_series(clean_series_title(stripped_q))
+            )
+            valid_movies = [m for m in super_movies if m.get("file_ids") or m.get("coming_soon") or m.get("status") == "coming_soon"]
     return (len(valid_movies) + len(series_list)) > 0
 
 
@@ -10088,7 +10097,7 @@ async def process_unified_filter_search(client: Client, message: Message, query_
         return False
 
     from database.series_db import search_super_movies, search_series, get_series_thumbnail
-    from utils import schedule_filter_message_delete
+    from utils import schedule_filter_message_delete, strip_search_technical_suffixes
 
     clean_q = clean_series_title(q)
     super_movies, series_list = await asyncio.gather(
@@ -10099,6 +10108,17 @@ async def process_unified_filter_search(client: Client, message: Message, query_
     # Filter out super movies with 0 files (unless marked Coming Soon)
     valid_movies = [m for m in super_movies if m.get("file_ids") or m.get("coming_soon") or m.get("status") == "coming_soon"]
     valid_series = series_list
+
+    # Retry Super Filter without trailing technical tags (e.g. "Marco 1080p mkv" -> "Marco")
+    if (len(valid_movies) + len(valid_series)) == 0:
+        stripped_q = strip_search_technical_suffixes(q)
+        if stripped_q and stripped_q.lower() != q.lower() and len(stripped_q) >= 2:
+            super_movies2, series_list2 = await asyncio.gather(
+                search_super_movies(stripped_q),
+                search_series(clean_series_title(stripped_q))
+            )
+            valid_movies = [m for m in super_movies2 if m.get("file_ids") or m.get("coming_soon") or m.get("status") == "coming_soon"]
+            valid_series = series_list2
 
     total_matches = len(valid_movies) + len(valid_series)
 
