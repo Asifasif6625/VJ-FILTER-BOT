@@ -156,22 +156,10 @@ async def give_filter(client, message):
         return  # GDBOT is Admin Backend only; never processes group search filters
     user_id = message.from_user.id if message.from_user else (message.sender_chat.id if message.sender_chat else 0)
     
-    # ── Check active wizard session (only block in PM or the exact wizard chat) ──
-    from utils import get_wizard_session, temp
-    msg_cid = message.chat.id if message.chat else 0
+    # ── Check active thumbnail prompt (GDBOT /series wizards never block Delivery Bot PM search) ──
+    from utils import temp
     is_pm_chat = bool(message.chat and message.chat.type == enums.ChatType.PRIVATE)
-    wiz_sess = get_wizard_session(user_id)
-    if wiz_sess is not None:
-        w_cid = wiz_sess.get("chat_id") or (wiz_sess.get("data", {}) if isinstance(wiz_sess.get("data"), dict) else {}).get("chat_id")
-        if is_pm_chat or (w_cid and int(w_cid) == int(msg_cid)):
-            return
-    if is_pm_chat and (
-        user_id in getattr(temp, "AUTO_SERIES", {}) or
-        user_id in getattr(temp, "AUTO_MOVIE", {}) or
-        user_id in getattr(temp, "SERIES_WIZARD", {}) or
-        user_id in getattr(temp, "AUTO_MOVIE_BATCH", {}) or
-        getattr(temp, "SETTING_SERIES_THUMB", {}).get(user_id)
-    ):
+    if is_pm_chat and getattr(temp, "SETTING_SERIES_THUMB", {}).get(user_id):
         return
 
     if message.chat.id != SUPPORT_CHAT_ID:
@@ -248,22 +236,10 @@ async def pm_text(bot, message):
         logger.info(f"[PM SEARCH SKIP]\nreason=url_or_id\ntext={content}")
         return
     
-    # ── Check active wizard session (only block in PM or the exact wizard chat) ──
-    from utils import get_wizard_session, temp
-    msg_cid = message.chat.id if message.chat else 0
+    # ── Check active thumbnail prompt (GDBOT /series wizards never block Delivery Bot PM search) ──
+    from utils import temp
     is_pm_chat = bool(message.chat and message.chat.type == enums.ChatType.PRIVATE)
-    wiz_sess = get_wizard_session(user_id)
-    if wiz_sess is not None:
-        w_cid = wiz_sess.get("chat_id") or (wiz_sess.get("data", {}) if isinstance(wiz_sess.get("data"), dict) else {}).get("chat_id")
-        if is_pm_chat or (w_cid and int(w_cid) == int(msg_cid)):
-            return
-    if is_pm_chat and (
-        user_id in getattr(temp, "AUTO_SERIES", {}) or
-        user_id in getattr(temp, "AUTO_MOVIE", {}) or
-        user_id in getattr(temp, "SERIES_WIZARD", {}) or
-        user_id in getattr(temp, "AUTO_MOVIE_BATCH", {}) or
-        getattr(temp, "SETTING_SERIES_THUMB", {}).get(user_id)
-    ):
+    if is_pm_chat and getattr(temp, "SETTING_SERIES_THUMB", {}).get(user_id):
         return
         
     # ── English-only guard ──
@@ -4367,7 +4343,13 @@ async def auto_filter(client, name, msg, reply_msg=None, ai_search=True, spoll=F
                 await _send_not_found_or_release_reply(client, message, search)
                 return
 
-            await render_normal_grouped_results(client=client, message=message, query_text=search, files=files, reply_msg=reply_msg, page=0)
+            try:
+                rendered = await render_normal_grouped_results(client=client, message=message, query_text=search, files=files, reply_msg=reply_msg, page=0)
+            except Exception as re_err:
+                logger.error(f"[AUTO_FILTER RENDER ERROR] query='{search}' err={re_err}", exc_info=True)
+                rendered = False
+            if not rendered:
+                await _send_not_found_or_release_reply(client, message, search)
             return
         else:
             return
@@ -4915,13 +4897,25 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
                         reply_to_message_id=reply_to_id
                     )
                 except Exception:
-                    sent_msg = await client.send_message(
-                        chat_id=chat_id,
-                        text=details_caption,
-                        reply_markup=markup,
-                        parse_mode=enums.ParseMode.HTML,
-                        reply_to_message_id=reply_to_id
-                    )
+                    try:
+                        sent_msg = await client.send_message(
+                            chat_id=chat_id,
+                            text=details_caption,
+                            reply_markup=markup,
+                            parse_mode=enums.ParseMode.HTML,
+                            reply_to_message_id=reply_to_id
+                        )
+                    except Exception:
+                        try:
+                            sent_msg = await client.send_message(
+                                chat_id=chat_id,
+                                text=details_caption,
+                                reply_markup=markup,
+                                parse_mode=enums.ParseMode.HTML
+                            )
+                        except Exception as te:
+                            logger.error(f"[NORMAL SINGLE GROUP TEXT FAILED] {te}")
+                            sent_msg = None
 
         if sent_msg:
             schedule_filter_message_delete(client, chat_id, sent_msg.id, delay=1200)
@@ -5059,8 +5053,7 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
                     photo=thumb,
                     caption=caption_text,
                     reply_markup=markup,
-                    parse_mode=enums.ParseMode.HTML,
-                    reply_to_message_id=reply_to_id
+                    parse_mode=enums.ParseMode.HTML
                 )
             else:
                 sent_msg = await client.send_photo(
@@ -5080,8 +5073,7 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
                             photo=fallback_poster,
                             caption=caption_text,
                             reply_markup=markup,
-                            parse_mode=enums.ParseMode.HTML,
-                            reply_to_message_id=reply_to_id
+                            parse_mode=enums.ParseMode.HTML
                         )
                     else:
                         sent_msg = await client.send_photo(
@@ -5098,24 +5090,43 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
 
         if not sent_msg:
             try:
+                sent_msg = await client.send_photo(
+                    chat_id=chat_id,
+                    photo=fallback_poster,
+                    caption=caption_text,
+                    reply_markup=markup,
+                    parse_mode=enums.ParseMode.HTML
+                )
+            except Exception:
+                sent_msg = None
+
+        if not sent_msg:
+            try:
                 if message:
                     sent_msg = await message.reply_text(
                         text=caption_text,
                         reply_markup=markup,
-                        parse_mode=enums.ParseMode.HTML,
-                        reply_to_message_id=reply_to_id
+                        parse_mode=enums.ParseMode.HTML
                     )
                 else:
                     sent_msg = await client.send_message(
                         chat_id=chat_id,
                         text=caption_text,
                         reply_markup=markup,
-                        parse_mode=enums.ParseMode.HTML,
-                        reply_to_message_id=reply_to_id
+                        parse_mode=enums.ParseMode.HTML
                     )
             except Exception as te:
-                logger.error(f"[NORMAL GROUP RENDER TEXT FAILED] {te}")
-                return False
+                logger.warning(f"[NORMAL GROUP REPLY TEXT FAILED] {te}. Trying direct send_message...")
+                try:
+                    sent_msg = await client.send_message(
+                        chat_id=chat_id,
+                        text=caption_text,
+                        reply_markup=markup,
+                        parse_mode=enums.ParseMode.HTML
+                    )
+                except Exception as te2:
+                    logger.error(f"[NORMAL GROUP RENDER TEXT FAILED] {te2}")
+                    return False
 
     if sent_msg:
         schedule_filter_message_delete(client, sent_msg.chat.id, sent_msg.id, delay=180)
@@ -7767,7 +7778,13 @@ async def child_filter_message_handler(client: Client, message: Message):
         return
 
     # Render Normal Filter Results with max 5 buttons per page and 20-min auto-delete
-    await render_normal_grouped_results(client=client, message=message, query_text=search, files=files, reply_msg=None, page=0)
+    try:
+        rendered = await render_normal_grouped_results(client=client, message=message, query_text=search, files=files, reply_msg=None, page=0)
+    except Exception as re_err:
+        logger.error(f"[CHILD BOT RENDER ERROR] query='{search}' err={re_err}", exc_info=True)
+        rendered = False
+    if not rendered:
+        await _send_not_found_or_release_reply(client, message, search)
 
 
 def register_normal_filter_handlers(child_bot: Client) -> int:
