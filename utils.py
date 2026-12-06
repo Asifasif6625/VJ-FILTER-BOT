@@ -6761,160 +6761,70 @@ except Exception:
     pass
 
 
-def build_normal_filter_widget_html(query_text: str, groups: list[dict], bot_username: str) -> str:
-    """
-    Build a compact self-contained HTML+CSS+JS interactive widget (Bot API 10.4 sendWidget)
-    for Normal Filter results in PM. Safely stays well within the 32KB HTML limit.
-    """
-    import html as _html
-    import json as _json
-
-    clean_bot = str(bot_username or "Bot").lstrip("@")
-    items = []
-    for g in (groups or [])[:40]:
-        gid = str(g.get("group_id") or "").strip()
-        if not gid:
-            continue
-        label = str(g.get("button_label") or g.get("title") or "Files").strip()
-        if len(label) > 64:
-            label = label[:61] + "..."
-        items.append({
-            "id": gid,
-            "l": label,
-            "t": "s" if g.get("is_series") else "m",
-            "c": len(g.get("file_ids") or g.get("files") or []),
-        })
-
-    q_esc = _html.escape(str(query_text or "Search"))
-    data_json = _json.dumps(items, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
-    bot_js = _json.dumps(clean_bot, ensure_ascii=True)
-
-    return f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
-*{{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}}
-body{{background:#0f172a;color:#f8fafc;padding:10px;font-size:13px}}
-.hdr{{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px}}
-.q{{font-weight:700;font-size:14px;color:#38bdf8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
-.cnt{{background:#1e293b;color:#cbd5e1;padding:2px 8px;border-radius:999px;font-size:11px;flex-shrink:0}}
-.tabs{{display:flex;gap:6px;margin-bottom:8px}}
-.tab{{flex:1;padding:5px 8px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;text-align:center}}
-.tab.on{{background:#0284c7;border-color:#0284c7;color:#fff}}
-.flt{{width:100%;padding:6px 10px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-size:12px;margin-bottom:8px;outline:none}}
-.list{{display:flex;flex-direction:column;gap:6px}}
-.row{{display:flex;justify-content:space-between;align-items:center;gap:8px;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:8px 10px;text-decoration:none;color:#f8fafc}}
-.row:hover{{border-color:#38bdf8}}
-.meta{{min-width:0;flex:1}}
-.ttl{{font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
-.sub{{font-size:11px;color:#94a3b8;margin-top:2px}}
-.btn{{background:#ef4444;color:#fff;padding:5px 10px;border-radius:7px;font-size:11px;font-weight:700;flex-shrink:0}}
-.pg{{display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:11px;color:#94a3b8}}
-.pg button{{background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:4px 10px;cursor:pointer}}
-.pg button:disabled{{opacity:.4;cursor:default}}
-.disc{{margin-top:8px;font-size:10.5px;color:#94a3b8;text-align:center}}
-</style></head>
-<body>
-<div class="hdr"><div class="q">🔎 {q_esc}</div><div class="cnt" id="tot"></div></div>
-<div class="tabs">
-  <button class="tab on" data-t="a" onclick="setTab('a')">All</button>
-  <button class="tab" data-t="m" onclick="setTab('m')">🎬 Movies</button>
-  <button class="tab" data-t="s" onclick="setTab('s')">📺 Series</button>
-</div>
-<input class="flt" id="q" placeholder="Filter results..." oninput="page=0;draw()">
-<div class="list" id="lst"></div>
-<div class="pg">
-  <button id="pv" onclick="page--;draw()">⬅ Prev</button>
-  <span id="pi">1/1</span>
-  <button id="nx" onclick="page++;draw()">Next ➜</button>
-</div>
-<div class="disc">⚠️ Auto-generated files &amp; details may contain errors.</div>
-<script>
-const DATA={data_json},BOT={bot_js};let tab='a',page=0;const PS=5;
-function setTab(t){{tab=t;page=0;document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('on',b.dataset.t===t));draw();}}
-function draw(){{
-  const kw=(document.getElementById('q').value||'').trim().toLowerCase();
-  const f=DATA.filter(x=>(tab==='a'||x.t===tab)&&(!kw||x.l.toLowerCase().includes(kw)));
-  const tp=Math.max(1,Math.ceil(f.length/PS));if(page>=tp)page=tp-1;if(page<0)page=0;
-  document.getElementById('tot').textContent=f.length+' found';
-  document.getElementById('pi').textContent=(page+1)+'/'+tp;
-  document.getElementById('pv').disabled=page<=0;
-  document.getElementById('nx').disabled=page>=tp-1;
-  const sl=f.slice(page*PS,(page+1)*PS);
-  const el=document.getElementById('lst');
-  if(!sl.length){{el.innerHTML='<div style="text-align:center;color:#94a3b8;padding:12px">No matching results</div>';return;}}
-  el.innerHTML=sl.map(x=>'<a class="row" href="https://t.me/'+BOT+'?start=norm_'+encodeURIComponent(x.id)+'"><div class="meta"><div class="ttl">'+x.l.replace(/[<>&"]/g,c=>({{'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}}[c]))+'</div><div class="sub">'+(x.t==='s'?'📺 Series':'🎬 Movie')+' • '+x.c+' file(s)</div></div><div class="btn">Get Files</div></a>').join('');
-}}
-draw();
-</script></body></html>"""
-
-
-async def send_normal_filter_widget_in_pm(
+async def attach_pm_copy_text_button(
     client,
     chat_id: int,
-    query_text: str,
-    groups: list[dict],
-    bot_username: str,
-    caption: str = None,
-    reply_to_message_id: int = None,
-):
+    message_id: int,
+    markup,
+    copy_value: str,
+    copy_label: str = "📋 Copy Name",
+) -> bool:
     """
-    Attempt to send an interactive HTML Widget (Bot API 10.4 sendWidget) in Private Chat.
-    Returns a synthetic Message-like object on success, or None to fall back to standard buttons.
+    Appends a Telegram Bot API `copy_text` inline button to an existing PM message
+    via `editMessageReplyMarkup`, preserving existing buttons & styles.
+    Safely no-ops if chat is not PM or API rejects `copy_text`.
     """
     import aiohttp
 
-    if not chat_id or int(chat_id) <= 0 or not groups:
-        return None
+    if not chat_id or int(chat_id) <= 0 or not message_id or not copy_value:
+        return False
     bot_tok = _get_ephemeral_bot_token(client)
     if not bot_tok:
-        return None
+        return False
 
-    html_doc = build_normal_filter_widget_html(query_text=query_text, groups=groups, bot_username=bot_username)
-    if len(html_doc.encode("utf-8")) > 32000:
-        return None
+    raw_rows = []
+    if hasattr(markup, "inline_keyboard"):
+        rows = markup.inline_keyboard or []
+    elif isinstance(markup, list):
+        rows = markup
+    else:
+        rows = []
 
+    for row in rows:
+        raw_row = []
+        for b in (row if isinstance(row, list) else [row]):
+            if isinstance(b, dict):
+                raw_row.append(dict(b))
+                continue
+            b_dict = {"text": getattr(b, "text", "")}
+            if getattr(b, "url", None):
+                b_dict["url"] = b.url
+            elif getattr(b, "callback_data", None):
+                b_dict["callback_data"] = b.callback_data
+            if getattr(b, "style", None):
+                b_dict["style"] = b.style
+            if getattr(b, "icon_custom_emoji_id", None):
+                b_dict["icon_custom_emoji_id"] = str(b.icon_custom_emoji_id)
+            raw_row.append(b_dict)
+        if raw_row:
+            raw_rows.append(raw_row)
+
+    raw_rows.append([{"text": copy_label, "copy_text": {"text": str(copy_value)[:256]}}])
     payload = {
         "chat_id": int(chat_id),
-        "html": html_doc,
-        "width": 460,
-        "height": 420,
+        "message_id": int(message_id),
+        "reply_markup": {"inline_keyboard": raw_rows},
     }
-    if caption:
-        payload["caption"] = str(caption)[:1024]
-        payload["parse_mode"] = "HTML"
-    if reply_to_message_id:
-        payload["reply_parameters"] = {
-            "message_id": int(reply_to_message_id),
-            "allow_sending_without_reply": True,
-        }
-
-    url = f"https://api.telegram.org/bot{bot_tok}/sendWidget"
+    url = f"https://api.telegram.org/bot{bot_tok}/editMessageReplyMarkup"
     try:
-        timeout = aiohttp.ClientTimeout(total=3.5)
+        timeout = aiohttp.ClientTimeout(total=2.5)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(url, json=payload) as resp:
                 data = await resp.json(content_type=None)
-        if not isinstance(data, dict) or not data.get("ok"):
-            logger.debug(f"[SEND WIDGET FALLBACK] api_res={data}")
-            return None
-        mid = (data.get("result") or {}).get("message_id")
-        if not mid:
-            return None
+        return bool(isinstance(data, dict) and data.get("ok"))
+    except Exception:
+        return False
 
-        class _WidgetChat:
-            def __init__(self, cid_):
-                self.id = cid_
-                self.type = enums.ChatType.PRIVATE
-
-        class _WidgetMsg:
-            def __init__(self, cid_, mid_):
-                self.id = mid_
-                self.chat = _WidgetChat(cid_)
-
-        return _WidgetMsg(int(chat_id), int(mid))
-    except Exception as we:
-        logger.debug(f"[SEND WIDGET FALLBACK] err={we}")
-        return None
 
 
 
