@@ -4778,8 +4778,10 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
 
         from plugins.series import make_styled_button
         get_all_btn = make_styled_button("⌯⌲ Get All File", callback_data=f"norm_getall#{norm_group_id}", style="danger")
+        disc_btn = make_styled_button("⚠ Disclaimer", callback_data="norm_disc", style="success")
         markup = InlineKeyboardMarkup([
-            [get_all_btn]
+            [get_all_btn],
+            [disc_btn]
         ])
 
         from info import DEFAULT_POSTER, PICS
@@ -4918,6 +4920,10 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
         if sent_msg:
             schedule_filter_message_delete(client, chat_id, sent_msg.id, delay=1200)
             BUTTON_OWNERS[f"{chat_id}-{sent_msg.id}"] = real_user_id
+            if chat_id and int(chat_id) > 0:
+                from utils import attach_pm_copy_text_button
+                copy_val = target_grp.get("title") or query_text
+                asyncio.create_task(attach_pm_copy_text_button(client, chat_id, sent_msg.id, markup, copy_val))
             return True
         return False
 
@@ -4926,30 +4932,8 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
         f"ᯤ Search quary: {html.escape(query_text)}\n"
         f"ᯤ Requester: {requester_name}\n"
         f"ᯤ Total list: {len(groups)}"
-        f"</i></b>\n\n"
-        f"<i>⚠️ Auto-generated files &amp; details may contain errors.</i>"
+        f"</i></b>"
     )
-
-    # ── PM Interactive HTML Widget (Bot API 10.4 sendWidget) with automatic fallback ──
-    is_pm_chat = bool(chat_id and int(chat_id) > 0)
-    if is_pm_chat and not reply_msg:
-        try:
-            from utils import send_normal_filter_widget_in_pm, schedule_filter_message_delete
-            widget_msg = await send_normal_filter_widget_in_pm(
-                client=client,
-                chat_id=chat_id,
-                query_text=query_text,
-                groups=groups,
-                bot_username=bot_username,
-                caption=caption_text,
-                reply_to_message_id=message.id if message else None,
-            )
-            if widget_msg:
-                schedule_filter_message_delete(client, widget_msg.chat.id, widget_msg.id, delay=180)
-                BUTTON_OWNERS[f"{widget_msg.chat.id}-{widget_msg.id}"] = real_user_id
-                return True
-        except Exception as w_ex:
-            logger.debug(f"[PM WIDGET FALLBACK] {w_ex}")
 
     # ── Fetch Poster for Normal Suggestion Message ──
     from info import DEFAULT_POSTER, PICS
@@ -5151,6 +5135,12 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
     if sent_msg:
         schedule_filter_message_delete(client, sent_msg.chat.id, sent_msg.id, delay=180)
         BUTTON_OWNERS[f"{sent_msg.chat.id}-{sent_msg.id}"] = real_user_id
+        if sent_msg.chat.id and int(sent_msg.chat.id) > 0:
+            try:
+                from utils import attach_pm_copy_text_button
+                asyncio.create_task(attach_pm_copy_text_button(client, sent_msg.chat.id, sent_msg.id, markup, query_text, copy_label="📋 Copy Search"))
+            except Exception:
+                pass
     return True
 
 
@@ -5294,8 +5284,7 @@ async def format_normal_filter_details_card(group_data: dict, requester_name: st
         f"☁︎ Release Date: {html.escape(rel_date_str)}\n"
         f"☁︎ Rating: {html.escape(rating_str)}\n"
         f"{req_line}"
-        f"</i>\n\n"
-        f"<i>⚠️ Auto-generated files &amp; details may contain errors.</i>"
+        f"</i>"
     )
     return details_caption, poster_url
 
@@ -5475,10 +5464,11 @@ async def cb_normal_group_select(client: Client, query: CallbackQuery):
     from plugins.series import make_styled_button
     get_all_btn = make_styled_button("⌯⌲ Get All File", callback_data=f"norm_getall#{norm_group_id}", style="danger")
     back_btn = make_styled_button("⬅️ Back", callback_data=back_data, style="primary")
+    disc_btn = make_styled_button("⚠ Disclaimer", callback_data="norm_disc", style="success")
 
     markup = InlineKeyboardMarkup([
         [get_all_btn],
-        [back_btn]
+        [back_btn, disc_btn]
     ])
 
     target_poster = poster_url or group_data.get("poster")
@@ -5537,6 +5527,9 @@ async def cb_normal_group_select(client: Client, query: CallbackQuery):
                         except Exception:
                             await query.message.edit_reply_markup(reply_markup=markup)
                         schedule_filter_message_delete(client, chat_id, query.message.id, delay=180 if chat_id < 0 else 600)
+                    if chat_id and int(chat_id) > 0:
+                        from utils import attach_pm_copy_text_button
+                        asyncio.create_task(attach_pm_copy_text_button(client, chat_id, query.message.id, markup, group_data.get("title") or "Movie"))
                 else:
                     # Original message was text: delete text msg and send photo
                     try:
@@ -5635,30 +5628,8 @@ async def cb_normal_group_back(client: Client, query: CallbackQuery):
         f"ᯤ Search quary: {html.escape(query_text)}\n"
         f"ᯤ Requester: {requester_name}\n"
         f"ᯤ Total list: {len(groups)}"
-        f"</i></b>\n\n"
-        f"<i>⚠️ Auto-generated files &amp; details may contain errors.</i>"
+        f"</i></b>"
     )
-
-    # ── PM Interactive HTML Widget (Bot API 10.4 sendWidget) with automatic fallback ──
-    is_pm_chat = bool(chat_id and int(chat_id) > 0)
-    if is_pm_chat and not reply_msg:
-        try:
-            from utils import send_normal_filter_widget_in_pm, schedule_filter_message_delete
-            widget_msg = await send_normal_filter_widget_in_pm(
-                client=client,
-                chat_id=chat_id,
-                query_text=query_text,
-                groups=groups,
-                bot_username=bot_username,
-                caption=caption_text,
-                reply_to_message_id=message.id if message else None,
-            )
-            if widget_msg:
-                schedule_filter_message_delete(client, widget_msg.chat.id, widget_msg.id, delay=180)
-                BUTTON_OWNERS[f"{widget_msg.chat.id}-{widget_msg.id}"] = real_user_id
-                return True
-        except Exception as w_ex:
-            logger.debug(f"[PM WIDGET FALLBACK] {w_ex}")
 
     from info import DEFAULT_POSTER, PICS
     fallback_poster = (random.choice(PICS) if (PICS and isinstance(PICS, list)) else DEFAULT_POSTER) or "https://files.catbox.moe/zck4ym.jpg"
@@ -5771,6 +5742,11 @@ async def cb_normal_group_back(client: Client, query: CallbackQuery):
         logger.error(f"[NORMAL BACK EDIT MSG ERROR] {ee}")
 
     await query.answer()
+
+
+@Client.on_callback_query(filters.regex(r"^norm_noop#"), group=-20)
+async def cb_norm_noop(client: Client, query: CallbackQuery):
+    await query.answer("⏳ Files are being sent...", show_alert=False)
 
 
 @Client.on_callback_query(filters.regex(r"^norm_disc"), group=-20)
@@ -5945,9 +5921,17 @@ async def cb_norm_get_all_file(client: Client, query: CallbackQuery):
         return await query.answer("⚠️ File delivery is already in progress!", show_alert=True)
 
     try:
-        await query.answer()
+        await query.answer("⚡ Starting file delivery...")
     except Exception:
         pass
+
+    if is_pm and query.message:
+        try:
+            await query.message.edit_reply_markup(
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⏳ Sending Files...", callback_data="norm_noop#sending")]])
+            )
+        except Exception:
+            pass
 
     started = await start_normal_file_delivery_in_pm(client, user_id=user_id, norm_group_id=group_id, trigger_msg=query.message)
     if not started:
@@ -5966,16 +5950,19 @@ async def send_get_all_file_poster_in_pm(client: Client, user_id: int, group_dat
 
     details_caption, poster_url = await format_normal_filter_details_card(group_data)
     get_all_btn = make_styled_button("⌯⌲ Get All File", callback_data=f"norm_getall#{norm_group_id}", style="danger")
+    disc_btn = make_styled_button("⚠ Disclaimer", callback_data="norm_disc", style="success")
 
     rows = [[get_all_btn]]
     if norm_group_id.startswith("m_"):
         mid = norm_group_id[2:]
         lang_btn = make_styled_button("🌐 Select Language", callback_data=f"mvlang#{mid}#None#{user_id}-0", style="primary")
-        rows.append([lang_btn])
+        rows.append([lang_btn, disc_btn])
     elif norm_group_id.startswith("s_"):
         sid = norm_group_id[2:]
         lang_btn = make_styled_button("🌐 Select Language", callback_data=f"ser_lang#{sid}#None#{user_id}-0", style="primary")
-        rows.append([lang_btn])
+        rows.append([lang_btn, disc_btn])
+    else:
+        rows.append([disc_btn])
 
     markup = InlineKeyboardMarkup(rows)
 
@@ -6006,6 +5993,8 @@ async def send_get_all_file_poster_in_pm(client: Client, user_id: int, group_dat
         )
         schedule_filter_message_delete(client, sent_msg.chat.id, sent_msg.id, delay=600)
         BUTTON_OWNERS[f"{sent_msg.chat.id}-{sent_msg.id}"] = user_id
+        from utils import attach_pm_copy_text_button
+        asyncio.create_task(attach_pm_copy_text_button(client, sent_msg.chat.id, sent_msg.id, markup, group_data.get("title") or "Movie"))
         return True
     except Exception as pe:
         logger.warning(f"[GET ALL POSTER PHOTO ERROR] {pe}")
@@ -7891,6 +7880,7 @@ def register_normal_filter_handlers(child_bot: Client) -> int:
     child_bot.add_handler(CallbackQueryHandler(cb_normal_group_select, filters.regex(r"^norm_grp#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_normal_group_back, filters.regex(r"^norm_back#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_norm_disclaimer, filters.regex(r"^norm_disc")), group=0)
+    child_bot.add_handler(CallbackQueryHandler(cb_norm_noop, filters.regex(r"^norm_noop#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_norm_get_all_file, filters.regex(r"^norm_getall#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_norm_stop_files, filters.regex(r"^norm_stop#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_manual_ano_pick, filters.regex(r"^mano_pick#")), group=0)
