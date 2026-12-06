@@ -4920,10 +4920,6 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
         if sent_msg:
             schedule_filter_message_delete(client, chat_id, sent_msg.id, delay=1200)
             BUTTON_OWNERS[f"{chat_id}-{sent_msg.id}"] = real_user_id
-            if chat_id and int(chat_id) > 0:
-                from utils import attach_pm_copy_text_button
-                copy_val = target_grp.get("title") or query_text
-                asyncio.create_task(attach_pm_copy_text_button(client, chat_id, sent_msg.id, markup, copy_val))
             return True
         return False
 
@@ -5135,12 +5131,6 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
     if sent_msg:
         schedule_filter_message_delete(client, sent_msg.chat.id, sent_msg.id, delay=180)
         BUTTON_OWNERS[f"{sent_msg.chat.id}-{sent_msg.id}"] = real_user_id
-        if sent_msg.chat.id and int(sent_msg.chat.id) > 0:
-            try:
-                from utils import attach_pm_copy_text_button
-                asyncio.create_task(attach_pm_copy_text_button(client, sent_msg.chat.id, sent_msg.id, markup, query_text, copy_label="📋 Copy Search"))
-            except Exception:
-                pass
     return True
 
 
@@ -5527,9 +5517,6 @@ async def cb_normal_group_select(client: Client, query: CallbackQuery):
                         except Exception:
                             await query.message.edit_reply_markup(reply_markup=markup)
                         schedule_filter_message_delete(client, chat_id, query.message.id, delay=180 if chat_id < 0 else 600)
-                    if chat_id and int(chat_id) > 0:
-                        from utils import attach_pm_copy_text_button
-                        asyncio.create_task(attach_pm_copy_text_button(client, chat_id, query.message.id, markup, group_data.get("title") or "Movie"))
                 else:
                     # Original message was text: delete text msg and send photo
                     try:
@@ -5744,11 +5731,6 @@ async def cb_normal_group_back(client: Client, query: CallbackQuery):
     await query.answer()
 
 
-@Client.on_callback_query(filters.regex(r"^norm_noop#"), group=-20)
-async def cb_norm_noop(client: Client, query: CallbackQuery):
-    await query.answer("⏳ Files are being sent...", show_alert=False)
-
-
 @Client.on_callback_query(filters.regex(r"^norm_disc"), group=-20)
 async def cb_norm_disclaimer(client: Client, query: CallbackQuery):
     await query.answer(
@@ -5921,17 +5903,9 @@ async def cb_norm_get_all_file(client: Client, query: CallbackQuery):
         return await query.answer("⚠️ File delivery is already in progress!", show_alert=True)
 
     try:
-        await query.answer("⚡ Starting file delivery...")
+        await query.answer()
     except Exception:
         pass
-
-    if is_pm and query.message:
-        try:
-            await query.message.edit_reply_markup(
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⏳ Sending Files...", callback_data="norm_noop#sending")]])
-            )
-        except Exception:
-            pass
 
     started = await start_normal_file_delivery_in_pm(client, user_id=user_id, norm_group_id=group_id, trigger_msg=query.message)
     if not started:
@@ -5993,8 +5967,6 @@ async def send_get_all_file_poster_in_pm(client: Client, user_id: int, group_dat
         )
         schedule_filter_message_delete(client, sent_msg.chat.id, sent_msg.id, delay=600)
         BUTTON_OWNERS[f"{sent_msg.chat.id}-{sent_msg.id}"] = user_id
-        from utils import attach_pm_copy_text_button
-        asyncio.create_task(attach_pm_copy_text_button(client, sent_msg.chat.id, sent_msg.id, markup, group_data.get("title") or "Movie"))
         return True
     except Exception as pe:
         logger.warning(f"[GET ALL POSTER PHOTO ERROR] {pe}")
@@ -7880,7 +7852,6 @@ def register_normal_filter_handlers(child_bot: Client) -> int:
     child_bot.add_handler(CallbackQueryHandler(cb_normal_group_select, filters.regex(r"^norm_grp#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_normal_group_back, filters.regex(r"^norm_back#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_norm_disclaimer, filters.regex(r"^norm_disc")), group=0)
-    child_bot.add_handler(CallbackQueryHandler(cb_norm_noop, filters.regex(r"^norm_noop#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_norm_get_all_file, filters.regex(r"^norm_getall#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_norm_stop_files, filters.regex(r"^norm_stop#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_manual_ano_pick, filters.regex(r"^mano_pick#")), group=0)
