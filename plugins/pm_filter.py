@@ -4778,10 +4778,8 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
 
         from plugins.series import make_styled_button
         get_all_btn = make_styled_button("⌯⌲ Get All File", callback_data=f"norm_getall#{norm_group_id}", style="danger")
-        disc_btn = make_styled_button("⚠ Disclaimer", callback_data="norm_disc", style="success")
         markup = InlineKeyboardMarkup([
-            [get_all_btn],
-            [disc_btn]
+            [get_all_btn]
         ])
 
         from info import DEFAULT_POSTER, PICS
@@ -4928,8 +4926,30 @@ async def render_normal_grouped_results(client: Client, message: Message, query_
         f"ᯤ Search quary: {html.escape(query_text)}\n"
         f"ᯤ Requester: {requester_name}\n"
         f"ᯤ Total list: {len(groups)}"
-        f"</i></b>"
+        f"</i></b>\n\n"
+        f"<i>⚠️ Auto-generated files &amp; details may contain errors.</i>"
     )
+
+    # ── PM Interactive HTML Widget (Bot API 10.4 sendWidget) with automatic fallback ──
+    is_pm_chat = bool(chat_id and int(chat_id) > 0)
+    if is_pm_chat and not reply_msg:
+        try:
+            from utils import send_normal_filter_widget_in_pm, schedule_filter_message_delete
+            widget_msg = await send_normal_filter_widget_in_pm(
+                client=client,
+                chat_id=chat_id,
+                query_text=query_text,
+                groups=groups,
+                bot_username=bot_username,
+                caption=caption_text,
+                reply_to_message_id=message.id if message else None,
+            )
+            if widget_msg:
+                schedule_filter_message_delete(client, widget_msg.chat.id, widget_msg.id, delay=180)
+                BUTTON_OWNERS[f"{widget_msg.chat.id}-{widget_msg.id}"] = real_user_id
+                return True
+        except Exception as w_ex:
+            logger.debug(f"[PM WIDGET FALLBACK] {w_ex}")
 
     # ── Fetch Poster for Normal Suggestion Message ──
     from info import DEFAULT_POSTER, PICS
@@ -5274,7 +5294,8 @@ async def format_normal_filter_details_card(group_data: dict, requester_name: st
         f"☁︎ Release Date: {html.escape(rel_date_str)}\n"
         f"☁︎ Rating: {html.escape(rating_str)}\n"
         f"{req_line}"
-        f"</i>"
+        f"</i>\n\n"
+        f"<i>⚠️ Auto-generated files &amp; details may contain errors.</i>"
     )
     return details_caption, poster_url
 
@@ -5454,11 +5475,10 @@ async def cb_normal_group_select(client: Client, query: CallbackQuery):
     from plugins.series import make_styled_button
     get_all_btn = make_styled_button("⌯⌲ Get All File", callback_data=f"norm_getall#{norm_group_id}", style="danger")
     back_btn = make_styled_button("⬅️ Back", callback_data=back_data, style="primary")
-    disc_btn = make_styled_button("⚠ Disclaimer", callback_data="norm_disc", style="success")
 
     markup = InlineKeyboardMarkup([
         [get_all_btn],
-        [back_btn, disc_btn]
+        [back_btn]
     ])
 
     target_poster = poster_url or group_data.get("poster")
@@ -5615,8 +5635,30 @@ async def cb_normal_group_back(client: Client, query: CallbackQuery):
         f"ᯤ Search quary: {html.escape(query_text)}\n"
         f"ᯤ Requester: {requester_name}\n"
         f"ᯤ Total list: {len(groups)}"
-        f"</i></b>"
+        f"</i></b>\n\n"
+        f"<i>⚠️ Auto-generated files &amp; details may contain errors.</i>"
     )
+
+    # ── PM Interactive HTML Widget (Bot API 10.4 sendWidget) with automatic fallback ──
+    is_pm_chat = bool(chat_id and int(chat_id) > 0)
+    if is_pm_chat and not reply_msg:
+        try:
+            from utils import send_normal_filter_widget_in_pm, schedule_filter_message_delete
+            widget_msg = await send_normal_filter_widget_in_pm(
+                client=client,
+                chat_id=chat_id,
+                query_text=query_text,
+                groups=groups,
+                bot_username=bot_username,
+                caption=caption_text,
+                reply_to_message_id=message.id if message else None,
+            )
+            if widget_msg:
+                schedule_filter_message_delete(client, widget_msg.chat.id, widget_msg.id, delay=180)
+                BUTTON_OWNERS[f"{widget_msg.chat.id}-{widget_msg.id}"] = real_user_id
+                return True
+        except Exception as w_ex:
+            logger.debug(f"[PM WIDGET FALLBACK] {w_ex}")
 
     from info import DEFAULT_POSTER, PICS
     fallback_poster = (random.choice(PICS) if (PICS and isinstance(PICS, list)) else DEFAULT_POSTER) or "https://files.catbox.moe/zck4ym.jpg"
@@ -5924,19 +5966,16 @@ async def send_get_all_file_poster_in_pm(client: Client, user_id: int, group_dat
 
     details_caption, poster_url = await format_normal_filter_details_card(group_data)
     get_all_btn = make_styled_button("⌯⌲ Get All File", callback_data=f"norm_getall#{norm_group_id}", style="danger")
-    disc_btn = make_styled_button("⚠ Disclaimer", callback_data="norm_disc", style="success")
 
     rows = [[get_all_btn]]
     if norm_group_id.startswith("m_"):
         mid = norm_group_id[2:]
         lang_btn = make_styled_button("🌐 Select Language", callback_data=f"mvlang#{mid}#None#{user_id}-0", style="primary")
-        rows.append([lang_btn, disc_btn])
+        rows.append([lang_btn])
     elif norm_group_id.startswith("s_"):
         sid = norm_group_id[2:]
         lang_btn = make_styled_button("🌐 Select Language", callback_data=f"ser_lang#{sid}#None#{user_id}-0", style="primary")
-        rows.append([lang_btn, disc_btn])
-    else:
-        rows.append([disc_btn])
+        rows.append([lang_btn])
 
     markup = InlineKeyboardMarkup(rows)
 
