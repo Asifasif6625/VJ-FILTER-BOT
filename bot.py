@@ -92,13 +92,14 @@ async def start():
         start_cleanup_schedulers(TechVJBot)
         from utils import start_telegram_watchdog
         start_telegram_watchdog(TechVJBot)
-        from database.series_db import backfill_super_movie_normalized_names, load_super_button_emojis_cache, load_distribution_channel_cache, load_super_filter_cache, load_group_ephemeral_cache, load_group_reply_guard_cache
+        from database.series_db import backfill_super_movie_normalized_names, load_super_button_emojis_cache, load_distribution_channel_cache, load_super_filter_cache, load_group_ephemeral_cache, load_group_reply_guard_cache, load_channel_ephemeral_delivery_cache
         asyncio.create_task(backfill_super_movie_normalized_names())
         asyncio.create_task(load_super_button_emojis_cache())
         asyncio.create_task(load_distribution_channel_cache())
         asyncio.create_task(load_super_filter_cache())
         asyncio.create_task(load_group_ephemeral_cache())
         asyncio.create_task(load_group_reply_guard_cache())
+        asyncio.create_task(load_channel_ephemeral_delivery_cache())
     except Exception as e:
         logging.warning(f"Failed to start cleanup schedulers or migrations: {e}")
     logging.info(script.LOGO)

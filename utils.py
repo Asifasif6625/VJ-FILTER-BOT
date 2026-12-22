@@ -6555,6 +6555,632 @@ async def deliver_super_files_ephemeral_in_group(
     return delivered
 
 
+async def trigger_channel_ephemeral_delivery(
+    client,
+    query,
+    user_id: int,
+    files: list,
+    filter_type: str = "movie",
+    title: str = "",
+    year: str = "N/A",
+    language: str = "",
+    quality: str = "",
+    season: int = None,
+    poster: str = None,
+    metadata: dict = None,
+) -> bool:
+    """
+    Shared trigger for Super Filter (Movie/Series Quality click) and Normal Filter
+    (Get All File click) when Channel Ephemeral Delivery Mode is enabled.
+    Sends files into the configured channel (only visible to `user_id`, 30m auto-delete)
+    and presents a clickable 'Open Channel' button to the user.
+    """
+    from database.series_db import get_channel_ephemeral_delivery_id
+    from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    from pyrogram import enums
+    import info
+
+    if not files or not user_id:
+        return False
+
+    channel_id = await get_channel_ephemeral_delivery_id()
+    auth_ch = getattr(info, "AUTH_CHANNEL", None)
+    admins = getattr(info, "ADMINS", []) or []
+    if auth_ch and user_id not in admins:
+        try:
+            if not await is_subscribed(client, user_id):
+                req_mode = getattr(info, "REQUEST_TO_JOIN_MODE", False)
+                invite_link = await get_fsub_invite_link(client, auth_ch, creates_join_request=req_mode)
+                if invite_link:
+                    btn_txt = "📢 Send Join Request" if req_mode else "📢 Join Channel"
+                    try:
+                        await query.answer("📢 Please join our channel first!", show_alert=True)
+                    except Exception:
+                        pass
+                    if query.message:
+                        await query.message.reply_text(
+                            "📢 <b>Please join our channel first to get files!</b>",
+                            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(btn_txt, url=invite_link)]]),
+                            parse_mode=enums.ParseMode.HTML,
+                        )
+                    return True
+        except Exception:
+            pass
+
+    if is_delivery_in_progress(user_id):
+        try:
+            await query.answer("⏳ Please wait! Previous files are still sending...", show_alert=True)
+        except Exception:
+            pass
+        return True
+
+    channel_url = await get_ephemeral_channel_url(client, channel_id)
+    try:
+        await query.answer("📢 Sending files to Channel! Click Open Channel.", show_alert=False)
+    except Exception:
+        pass
+
+    async def _run_delivery():
+        set_delivery_in_progress(user_id, True)
+        try:
+            await deliver_files_to_ephemeral_channel(
+                client=client,
+                channel_id=channel_id,
+                user_id=user_id,
+                files=files,
+                filter_type=filter_type,
+                title=title,
+                year=year,
+                language=language,
+                quality=quality,
+                season=season,
+                poster=poster,
+                metadata=metadata,
+            )
+        finally:
+            set_delivery_in_progress(user_id, False)
+
+    asyncio.create_task(_run_delivery())
+
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("📢 Open Channel (Your Files)", url=channel_url)]])
+    notice_text = (
+        f"📢 <b>Files are being sent to the Channel!</b>\n\n"
+        f"👁 <i>Only visible to you • Auto-deletes in 30 minutes</i>\n"
+        f"👇 <b>Click below to open the channel:</b>"
+    )
+    if query.message:
+        try:
+            sent_n = await query.message.reply_text(
+                notice_text,
+                reply_markup=markup,
+                parse_mode=enums.ParseMode.HTML,
+            )
+            if sent_n and getattr(sent_n, "chat", None) and getattr(sent_n, "id", None):
+                schedule_filter_message_delete(client, sent_n.chat.id, sent_n.id, delay=60)
+        except Exception:
+            try:
+                await client.send_message(
+                    chat_id=user_id,
+                    text=notice_text,
+                    reply_markup=markup,
+                    parse_mode=enums.ParseMode.HTML,
+                )
+            except Exception:
+                pass
+    return True
+
+
+CHANNEL_REQUESTER_STICKER_ID = "CAACAgUAAxkBAAESYttrKsB3RzL7iMeNLexCZpQdqHRF6wACvAkAAtSWWVQrhBK5YikAATQ9BA"
+CHANNEL_EPHEMERAL_DELETE_DELAY = 1800  # 30 minutes
+
+
+def _format_duration_display(raw_val) -> str:
+    """Format duration (int seconds or string) into a clean human-readable string."""
+    if raw_val is None:
+        return ""
+    if isinstance(raw_val, (int, float)) and raw_val > 0:
+        total_sec = int(raw_val)
+        hrs, rem = divmod(total_sec, 3600)
+        mins, secs = divmod(rem, 60)
+        if hrs > 0:
+            return f"{hrs}h {mins:02d}m {secs:02d}s"
+        if mins > 0:
+            return f"{mins}m {secs:02d}s"
+        return f"{secs}s"
+    s = str(raw_val).strip()
+    return s if s and s.upper() != "N/A" else ""
+
+
+def _extract_file_duration(file_doc: dict, fallback_runtime: str = None) -> str:
+    """Extract duration from file metadata, filename/caption tags, or movie runtime fallback."""
+    if isinstance(file_doc, dict):
+        d_raw = file_doc.get("duration")
+        formatted = _format_duration_display(d_raw)
+        if formatted:
+            return formatted
+        text_blob = f"{file_doc.get('caption') or ''} {file_doc.get('file_name') or ''}"
+        m_hms = re.search(r"(?<!\d)(\d{1,2}:\d{2}(?::\d{2})?)(?!\d)", text_blob)
+        if m_hms:
+            return m_hms.group(1)
+        m_hm = re.search(r"(?i)(?<!\d)(\d{1,2}\s*h(?:\s*\d{1,2}\s*m)?|\d{2,3}\s*min(?:ute)?s?)(?!\w)", text_blob)
+        if m_hm:
+            return re.sub(r"\s+", " ", m_hm.group(1)).strip()
+    fb = _format_duration_display(fallback_runtime)
+    return fb if fb else "N/A"
+
+
+async def get_ephemeral_channel_url(client, channel_id: int) -> str:
+    """Resolve and cache a clickable Telegram invite/open URL for the target delivery channel."""
+    cid = int(channel_id)
+    if not hasattr(temp, "CHANNEL_DELIVERY_LINKS") or not isinstance(temp.CHANNEL_DELIVERY_LINKS, dict):
+        temp.CHANNEL_DELIVERY_LINKS = {}
+    if cid in temp.CHANNEL_DELIVERY_LINKS:
+        return temp.CHANNEL_DELIVERY_LINKS[cid]
+
+    url = None
+    if client:
+        try:
+            chat = await client.get_chat(cid)
+            if getattr(chat, "username", None):
+                url = f"https://t.me/{chat.username}"
+            elif getattr(chat, "invite_link", None):
+                url = str(chat.invite_link)
+        except Exception:
+            pass
+        if not url:
+            try:
+                url = str(await client.export_chat_invite_link(cid))
+            except Exception:
+                pass
+    if not url:
+        s_cid = str(abs(cid))
+        short_id = s_cid[3:] if s_cid.startswith("100") and len(s_cid) > 3 else s_cid
+        url = f"https://t.me/c/{short_id}"
+    temp.CHANNEL_DELIVERY_LINKS[cid] = url
+    return url
+
+
+async def send_ephemeral_channel_sticker(
+    client,
+    chat_id: int,
+    receiver_user_id: int,
+    sticker_id: str = CHANNEL_REQUESTER_STICKER_ID,
+    auto_delete_delay: int = CHANNEL_EPHEMERAL_DELETE_DELAY,
+):
+    """Send an ephemeral sticker ('Only visible to you') in the target channel."""
+    import aiohttp
+
+    bot_tok = _get_ephemeral_bot_token(client)
+    if not bot_tok or not chat_id or not receiver_user_id or not sticker_id:
+        return None
+
+    cid = int(chat_id)
+    uid = int(receiver_user_id)
+    payload = {
+        "chat_id": cid,
+        "sticker": str(sticker_id),
+        "ephemeral_message_parameters": {"receiver_user_id": uid},
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"https://api.telegram.org/bot{bot_tok}/sendSticker",
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
+                res_json = await resp.json()
+        if res_json.get("ok"):
+            res_obj = res_json.get("result") or {}
+            ephem_id = res_obj.get("ephemeral_message_id") or res_obj.get("message_id")
+            if ephem_id:
+                msg_obj = _register_ephemeral_message(client, cid, ephem_id, uid, False, bot_tok)
+                if auto_delete_delay and auto_delete_delay > 0:
+                    schedule_ephemeral_message_delete(client, cid, ephem_id, uid, delay=auto_delete_delay)
+                return msg_obj
+    except Exception as se:
+        logger.warning(f"[EPHEMERAL STICKER ERROR] chat={cid} user={uid} err={se}")
+    return None
+
+
+async def deliver_files_to_ephemeral_channel(
+    client,
+    channel_id: int,
+    user_id: int,
+    files: list,
+    filter_type: str = "movie",
+    title: str = "",
+    year: str = "N/A",
+    language: str = "",
+    quality: str = "",
+    season: int = None,
+    poster: str = None,
+    metadata: dict = None,
+    callback_query_id: str = None,
+) -> int:
+    """
+    Deliver Super Filter (quality click) or Normal Filter (Get All File click) files
+    into `channel_id` as ephemeral ('Only visible to you') messages with 30-min auto-delete:
+    1. Send requester sticker
+    2. Send Movie/Series details poster message before files
+    3. Send & pin Stop Files control message while sending; unpin & delete after completion
+    4. Send each file with full details caption including File Duration
+    """
+    import html
+    import uuid
+    import info
+    from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+    if not files or not channel_id or not user_id:
+        return 0
+
+    cid = int(channel_id)
+    uid = int(user_id)
+    del_delay = CHANNEL_EPHEMERAL_DELETE_DELAY
+
+    # Preload missing file metadata if needed
+    missing_ids = []
+    for f in files:
+        if isinstance(f, str):
+            missing_ids.append(f)
+        elif isinstance(f, dict) and (not f.get("file_name") or not f.get("file_size") or f.get("duration") is None):
+            if f.get("file_id"):
+                missing_ids.append(f["file_id"])
+    preloaded_map = {}
+    if missing_ids:
+        try:
+            from database.ia_filterdb import get_bulk_file_details
+            preloaded_map = await get_bulk_file_details(missing_ids)
+        except Exception:
+            pass
+
+    ordered_files = []
+    seen_ids = set()
+    for f in files:
+        if isinstance(f, str):
+            fdoc = preloaded_map.get(f, {"file_id": f})
+        elif isinstance(f, dict):
+            fid = f.get("file_id")
+            fdoc = {**preloaded_map[fid], **f} if (fid and fid in preloaded_map) else dict(f)
+        else:
+            continue
+        fid = fdoc.get("file_id")
+        if fid:
+            if fid in seen_ids:
+                continue
+            seen_ids.add(fid)
+        ordered_files.append(fdoc)
+
+    if filter_type == "series":
+        try:
+            from plugins.series import _extract_episode_number
+        except Exception:
+            _extract_episode_number = None
+
+        def _ch_ep_sort_key(f):
+            ep = f.get("episode")
+            if isinstance(ep, int) and ep > 0:
+                return (ep, f.get("file_name", ""))
+            try:
+                if ep is not None and str(ep).strip().lstrip("-").isdigit() and int(str(ep).strip()) > 0:
+                    return (int(str(ep).strip()), f.get("file_name", ""))
+            except Exception:
+                pass
+            if _extract_episode_number:
+                ex = _extract_episode_number(f.get("file_name", ""))
+                if ex is not None and ex > 0:
+                    return (ex, f.get("file_name", ""))
+            return (99999, f.get("file_name", ""))
+
+        ordered_files.sort(key=_ch_ep_sort_key)
+
+    total_files = len(ordered_files)
+    if total_files == 0:
+        return 0
+
+    # 1. Send requester sticker first (ephemeral, 30m auto-delete)
+    await send_ephemeral_channel_sticker(
+        client=client,
+        chat_id=cid,
+        receiver_user_id=uid,
+        sticker_id=CHANNEL_REQUESTER_STICKER_ID,
+        auto_delete_delay=del_delay,
+    )
+
+    # 2. Resolve movie/series metadata & poster and send details card BEFORE files
+    meta = dict(metadata) if isinstance(metadata, dict) else {}
+    target_poster = poster or meta.get("poster")
+    imdb_year = str(year or meta.get("year") or "N/A").strip()
+    imdb_rating = str(meta.get("rating") or "N/A").strip()
+    imdb_langs = meta.get("languages")
+    imdb_runtime = meta.get("runtime") or meta.get("duration")
+
+    if (not target_poster or str(target_poster).upper() == "N/A" or not imdb_runtime) and title:
+        try:
+            q_meta = f"{title} {imdb_year}" if imdb_year and imdb_year != "N/A" else title
+            fetched = await asyncio.wait_for(get_poster(q_meta), timeout=1.5)
+            if isinstance(fetched, dict):
+                if not target_poster or str(target_poster).upper() == "N/A":
+                    target_poster = fetched.get("poster")
+                if imdb_year == "N/A" and fetched.get("year"):
+                    imdb_year = str(fetched.get("year"))
+                if imdb_rating == "N/A" and fetched.get("rating"):
+                    imdb_rating = str(fetched.get("rating"))
+                if not imdb_langs and fetched.get("languages"):
+                    imdb_langs = fetched.get("languages")
+                if not imdb_runtime and fetched.get("runtime"):
+                    imdb_runtime = fetched.get("runtime")
+        except Exception:
+            pass
+
+    if isinstance(imdb_langs, list):
+        lang_disp = ", ".join(str(x) for x in imdb_langs if x) or (language or "Multi")
+    else:
+        lang_disp = str(imdb_langs or language or "Multi")
+    qual_disp = str(quality or meta.get("quality") or "All Qualities")
+    default_poster = getattr(info, "DEFAULT_POSTER", None) or "https://files.catbox.moe/zck4ym.jpg"
+    posters = [p for p in [target_poster, default_poster] if p and str(p).startswith("http")]
+
+    type_icon = "📺" if filter_type == "series" else "🎬"
+    season_line = f"📅 <b>Season:</b> <code>S{int(season):02d}</code>\n" if (filter_type == "series" and season is not None and str(season).isdigit()) else ""
+    details_caption = (
+        f"{type_icon} <b>{html.escape(str(title or 'Movie'))}</b>"
+        + (f" (<code>{html.escape(imdb_year)}</code>)" if imdb_year and imdb_year != "N/A" else "")
+        + "\n\n"
+        f"{season_line}"
+        f"🌐 <b>Languages:</b> <code>{html.escape(lang_disp)}</code>\n"
+        f"💿 <b>Quality:</b> <code>{html.escape(qual_disp)}</code>\n"
+        f"⭐ <b>Rating:</b> <code>{html.escape(imdb_rating)}</code>\n"
+        f"📁 <b>Total Files:</b> <code>{total_files}</code>\n\n"
+        f"<blockquote>👁 <b>Only Visible To You</b> • Auto-deletes in <b>30 minutes</b>\n"
+        f"📌 ഫയലുകൾ താഴെ വരുന്നുണ്ട് • 30 മിനിറ്റിനുള്ളിൽ ഓട്ടോമാറ്റിക്കായി ഡിലീറ്റ് ആകും!</blockquote>"
+    )
+
+    det_msg = await send_ephemeral_group_message(
+        client=client,
+        chat_id=cid,
+        receiver_user_id=uid,
+        photo=posters if posters else None,
+        caption=details_caption,
+        text=details_caption,
+        callback_query_id=callback_query_id,
+    )
+    if det_msg and getattr(det_msg, "id", None):
+        schedule_ephemeral_message_delete(client, cid, det_msg.id, uid, delay=del_delay)
+
+    # 3. Send & pin Stop Files control message during delivery; unpin & delete when finished
+    if not hasattr(temp, "CHANNEL_DELIVERY_SESSIONS"):
+        temp.CHANNEL_DELIVERY_SESSIONS = {}
+    session_id = f"chdel_{uid}_{uuid.uuid4().hex[:6]}"
+    temp.CHANNEL_DELIVERY_SESSIONS[session_id] = {
+        "cancelled": False,
+        "user_id": uid,
+        "chat_id": cid,
+    }
+    stop_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop Files", callback_data=f"chan_stop#{session_id}")]])
+
+    def _ctrl_text(cur: int, tot: int) -> str:
+        pct = int((cur / tot) * 100) if tot > 0 else 0
+        filled = min(max(int((cur / tot) * 10) if tot > 0 else 0, 0), 10)
+        bar = "▰" * filled + "▱" * (10 - filled)
+        return (
+            f"📥 <b>Delivering Files...</b>\n\n"
+            f"📊 <b>Progress:</b> <code>[{bar}] {pct}%</code> ({cur}/{tot})\n\n"
+            f"<i>ഫയലുകൾ നിർത്താൻ താഴെയുള്ള Stop ബട്ടൺ ക്ലിക്ക് ചെയ്യുക.</i>"
+        )
+
+    ctrl_msg = await send_ephemeral_group_message(
+        client=client,
+        chat_id=cid,
+        receiver_user_id=uid,
+        text=_ctrl_text(0, total_files),
+        reply_markup=stop_markup,
+    )
+    ctrl_mid = getattr(ctrl_msg, "id", None) if ctrl_msg else None
+    is_pinned = False
+    if ctrl_mid and client:
+        try:
+            await client.pin_chat_message(cid, ctrl_mid, disable_notification=True)
+            is_pinned = True
+        except Exception:
+            pass
+
+    delivered = 0
+    try:
+        for idx, fdoc in enumerate(ordered_files, 1):
+            sess = temp.CHANNEL_DELIVERY_SESSIONS.get(session_id, {})
+            if sess.get("cancelled"):
+                logger.info(f"[CHANNEL EPHEMERAL STOP] session_id={session_id} stopped at {idx - 1}/{total_files}")
+                break
+
+            raw_fname = str(fdoc.get("file_name") or "File").strip()
+            fname_esc = html.escape(raw_fname[:250])
+            fsize_str = html.escape(get_size(fdoc.get("file_size", 0)) if fdoc.get("file_size") else "Unknown Size")
+            dur_str = html.escape(_extract_file_duration(fdoc, fallback_runtime=imdb_runtime))
+            raw_lang = fdoc.get("language") or language or lang_disp or "Multi"
+            lang_str = html.escape(str(raw_lang).strip())
+            raw_qual = fdoc.get("quality") or fdoc.get("resolution") or quality or "HD"
+            qual_str = html.escape(str(raw_qual).strip())
+
+            if filter_type == "series":
+                s_num = fdoc.get("season") or season or 1
+                e_num = fdoc.get("episode") or idx
+                cap = (
+                    f"📺 <b>Series:</b> {html.escape(str(title or raw_fname))}\n"
+                    f"📌 <b>Episode:</b> S{int(s_num):02d}E{int(e_num):02d} ({idx}/{total_files})\n"
+                    f"📁 <b>File Name:</b> <code>{fname_esc}</code>\n"
+                    f"💾 <b>Size:</b> <code>{fsize_str}</code>\n"
+                    f"⏱ <b>Duration:</b> <code>{dur_str}</code>\n"
+                    f"🎞 <b>Quality:</b> <code>{qual_str}</code>\n"
+                    f"🔊 <b>Language:</b> <code>{lang_str}</code>\n\n"
+                    f"<blockquote>👁 Only visible to you • Auto-deletes in 30 minutes • Forward to Saved Messages!</blockquote>"
+                )
+            else:
+                cap = (
+                    f"🎬 <b>Movie:</b> {html.escape(str(title or raw_fname))}\n"
+                    f"📁 <b>File Name:</b> <code>{fname_esc}</code>\n"
+                    f"💾 <b>Size:</b> <code>{fsize_str}</code>\n"
+                    f"⏱ <b>Duration:</b> <code>{dur_str}</code>\n"
+                    f"🎞 <b>Quality:</b> <code>{qual_str}</code>\n"
+                    f"🔊 <b>Language:</b> <code>{lang_str}</code>\n"
+                    f"📦 <b>File:</b> {idx}/{total_files}\n\n"
+                    f"<blockquote>👁 Only visible to you • Auto-deletes in 30 minutes • Forward to Saved Messages!</blockquote>"
+                )
+
+            ok = await send_ephemeral_file_in_group(
+                client=client,
+                chat_id=cid,
+                receiver_user_id=uid,
+                file_doc=fdoc,
+                caption=cap,
+                auto_delete_delay=del_delay,
+            )
+            if ok:
+                delivered += 1
+
+            if ctrl_mid and (idx == total_files or idx % 2 == 0 or total_files <= 5):
+                try:
+                    await edit_ephemeral_group_message(
+                        client=client,
+                        chat_id=cid,
+                        message_id=ctrl_mid,
+                        receiver_user_id=uid,
+                        text=_ctrl_text(idx, total_files),
+                        reply_markup=stop_markup,
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(0.25)
+    finally:
+        temp.CHANNEL_DELIVERY_SESSIONS.pop(session_id, None)
+        if ctrl_mid:
+            if is_pinned and client:
+                try:
+                    await client.unpin_chat_message(cid, ctrl_mid)
+                except Exception:
+                    pass
+            try:
+                await delete_ephemeral_group_message(client, cid, ctrl_mid, receiver_user_id=uid)
+            except Exception:
+                pass
+
+    return delivered
+
+
+async def trigger_channel_ephemeral_delivery(
+    client,
+    query,
+    user_id: int,
+    files: list,
+    filter_type: str = "movie",
+    title: str = "",
+    year: str = "N/A",
+    language: str = "",
+    quality: str = "",
+    season: int = None,
+    poster: str = None,
+    metadata: dict = None,
+) -> bool:
+    """
+    Shared trigger for Super Filter (Movie/Series Quality click) and Normal Filter
+    (Get All File click) when Channel Ephemeral Delivery Mode is enabled.
+    Sends files into the configured channel (only visible to `user_id`, 30m auto-delete)
+    and presents a clickable 'Open Channel' button to the user.
+    """
+    from database.series_db import get_channel_ephemeral_delivery_id
+    from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    from pyrogram import enums
+    import info
+
+    if not files or not user_id:
+        return False
+
+    channel_id = await get_channel_ephemeral_delivery_id()
+    auth_ch = getattr(info, "AUTH_CHANNEL", None)
+    admins = getattr(info, "ADMINS", []) or []
+    if auth_ch and user_id not in admins:
+        try:
+            if not await is_subscribed(client, user_id):
+                req_mode = getattr(info, "REQUEST_TO_JOIN_MODE", False)
+                invite_link = await get_fsub_invite_link(client, auth_ch, creates_join_request=req_mode)
+                if invite_link:
+                    btn_txt = "📢 Send Join Request" if req_mode else "📢 Join Channel"
+                    try:
+                        await query.answer("📢 Please join our channel first!", show_alert=True)
+                    except Exception:
+                        pass
+                    if query.message:
+                        await query.message.reply_text(
+                            "📢 <b>Please join our channel first to get files!</b>",
+                            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(btn_txt, url=invite_link)]]),
+                            parse_mode=enums.ParseMode.HTML,
+                        )
+                    return True
+        except Exception:
+            pass
+
+    if is_delivery_in_progress(user_id):
+        try:
+            await query.answer("⏳ Please wait! Previous files are still sending...", show_alert=True)
+        except Exception:
+            pass
+        return True
+
+    channel_url = await get_ephemeral_channel_url(client, channel_id)
+    try:
+        await query.answer("📢 Sending files to Channel! Click Open Channel.", show_alert=False)
+    except Exception:
+        pass
+
+    async def _run_delivery():
+        set_delivery_in_progress(user_id, True)
+        try:
+            await deliver_files_to_ephemeral_channel(
+                client=client,
+                channel_id=channel_id,
+                user_id=user_id,
+                files=files,
+                filter_type=filter_type,
+                title=title,
+                year=year,
+                language=language,
+                quality=quality,
+                season=season,
+                poster=poster,
+                metadata=metadata,
+            )
+        finally:
+            set_delivery_in_progress(user_id, False)
+
+    asyncio.create_task(_run_delivery())
+
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("📢 Open Channel (Your Files)", url=channel_url)]])
+    notice_text = (
+        f"📢 <b>Files are being sent to the Channel!</b>\n\n"
+        f"👁 <i>Only visible to you • Auto-deletes in 30 minutes</i>\n"
+        f"👇 <b>Click below to open the channel:</b>"
+    )
+    if query.message:
+        try:
+            sent_n = await query.message.reply_text(
+                notice_text,
+                reply_markup=markup,
+                parse_mode=enums.ParseMode.HTML,
+            )
+            if sent_n and getattr(sent_n, "chat", None) and getattr(sent_n, "id", None):
+                schedule_filter_message_delete(client, sent_n.chat.id, sent_n.id, delay=60)
+        except Exception:
+            try:
+                await client.send_message(
+                    chat_id=user_id,
+                    text=notice_text,
+                    reply_markup=markup,
+                    parse_mode=enums.ParseMode.HTML,
+                )
+            except Exception:
+                pass
+    return True
+
+
 async def should_use_group_ephemeral(chat_id: int | str, user_id: int | str, msg_id: int | str = None) -> bool:
     """
     Return True when Super Filter group replies/delivery should be sent ephemerally ('Only visible to you').
