@@ -63,6 +63,7 @@ async def save_file(media, bot_id=None, sync_filters=True, return_doc=False):
     chat_id = getattr(media, "chat_id", None)
     message_id = getattr(media, "message_id", None)
     file_sz = getattr(media, "file_size", 0)
+    duration = getattr(media, "duration", None)
     bot_id = bot_id or getattr(media, "bot_id", None)
     bot_id_str = str(bot_id) if bot_id else None
 
@@ -194,6 +195,8 @@ async def save_file(media, bot_id=None, sync_filters=True, return_doc=False):
         file['chat_id'] = chat_id
     if message_id:
         file['message_id'] = message_id
+    if duration is not None:
+        file['duration'] = duration
 
     def _sync_insert():
         try:
@@ -269,7 +272,7 @@ def _sync_search_worker(query: str, offset: int, max_results: int):
         return clauses[0] if len(clauses) == 1 else {'$and': clauses}
 
     projection = {
-        "_id": 1, "file_id": 1, "file_name": 1, "file_size": 1,
+        "_id": 1, "file_id": 1, "file_name": 1, "file_size": 1, "duration": 1,
         "caption": 1, "chat_id": 1, "message_id": 1, "bot_file_map": 1, "file_type": 1
     }
 
@@ -425,7 +428,7 @@ def _sync_get_bulk_file_details(file_ids: list[str]) -> dict[str, dict]:
     file_map = {}
     q = {"$or": [{"file_id": {"$in": file_ids}}, {"file_ids": {"$in": file_ids}}]}
     proj = {
-        "_id": 1, "file_id": 1, "file_ids": 1, "file_name": 1, "file_size": 1,
+        "_id": 1, "file_id": 1, "file_ids": 1, "file_name": 1, "file_size": 1, "duration": 1,
         "caption": 1, "chat_id": 1, "message_id": 1, "bot_file_map": 1, "file_type": 1
     }
     for doc in col.find(q, proj):
