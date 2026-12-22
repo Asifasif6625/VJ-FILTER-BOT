@@ -935,6 +935,25 @@ async def movie_qual_callback(client: Client, query: CallbackQuery):
 
     start_url = f"https://t.me/{bot_username}?start=all_{req_key}"
 
+    # Channel Ephemeral Delivery Mode: send directly to configured channel (-1005641380494), visible only to requester
+    from database.series_db import is_channel_ephemeral_delivery
+    if await is_channel_ephemeral_delivery():
+        from utils import trigger_channel_ephemeral_delivery
+        await trigger_channel_ephemeral_delivery(
+            client=client,
+            query=query,
+            user_id=query.from_user.id,
+            files=files,
+            filter_type="movie",
+            title=title,
+            year=str(state.get("year", "N/A")),
+            language=lang,
+            quality=qual,
+            poster=state.get("poster"),
+            metadata=state,
+        )
+        return
+
     # Group Ephemeral Delivery: deliver movie files right inside the group visible ONLY to the sender
     from utils import extract_query_chat_msg, should_use_group_ephemeral, send_ephemeral_fsub_prompt, deliver_super_files_ephemeral_in_group, is_delivery_in_progress, set_delivery_in_progress
     q_cid, q_mid = extract_query_chat_msg(query, key)
@@ -5731,6 +5750,21 @@ async def cb_normal_group_back(client: Client, query: CallbackQuery):
     await query.answer()
 
 
+@Client.on_callback_query(filters.regex(r"^chan_stop#"), group=-20)
+async def cb_chan_stop_files(client: Client, query: CallbackQuery):
+    parts = query.data.split("#", 1)
+    if len(parts) < 2:
+        return await query.answer("⚠️ Invalid stop request.", show_alert=True)
+    session_id = parts[1]
+    sess = getattr(temp, "CHANNEL_DELIVERY_SESSIONS", {}).get(session_id)
+    if not sess:
+        return await query.answer("ℹ️ Delivery already finished or expired.", show_alert=True)
+    if str(query.from_user.id) != str(sess.get("user_id")):
+        return await query.answer("this is not your button 😊", show_alert=True)
+    sess["cancelled"] = True
+    await query.answer("🛑 Stopping file delivery...", show_alert=True)
+
+
 @Client.on_callback_query(filters.regex(r"^norm_disc"), group=-20)
 async def cb_norm_disclaimer(client: Client, query: CallbackQuery):
     await query.answer(
@@ -5829,6 +5863,30 @@ async def cb_norm_get_all_file(client: Client, query: CallbackQuery):
             await save_temp_request(group_id, group_data)
         except Exception:
             pass
+
+    # Channel Ephemeral Delivery Mode: send Normal Filter files directly to configured channel (-1005641380494)
+    from database.series_db import is_channel_ephemeral_delivery
+    if group_data and await is_channel_ephemeral_delivery():
+        raw_files = group_data.get("files", [])
+        if not raw_files and group_data.get("file_ids"):
+            from database.ia_filterdb import get_bulk_file_details
+            fmap = await get_bulk_file_details(group_data["file_ids"])
+            raw_files = [fmap[fid] for fid in group_data["file_ids"] if fid in fmap]
+        if raw_files:
+            from utils import trigger_channel_ephemeral_delivery
+            await trigger_channel_ephemeral_delivery(
+                client=client,
+                query=query,
+                user_id=user_id,
+                files=raw_files,
+                filter_type="series" if group_data.get("is_series") else "movie",
+                title=group_data.get("title", "Movie"),
+                year=str(group_data.get("year", "N/A")),
+                season=group_data.get("season"),
+                poster=group_data.get("poster"),
+                metadata=group_data,
+            )
+            return
 
     if not is_pm:
         start_url = f"https://t.me/{bot_username}?start=norm_{group_id}"
@@ -7854,6 +7912,7 @@ def register_normal_filter_handlers(child_bot: Client) -> int:
     child_bot.add_handler(CallbackQueryHandler(cb_norm_disclaimer, filters.regex(r"^norm_disc")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_norm_get_all_file, filters.regex(r"^norm_getall#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_norm_stop_files, filters.regex(r"^norm_stop#")), group=0)
+    child_bot.add_handler(CallbackQueryHandler(cb_chan_stop_files, filters.regex(r"^chan_stop#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(cb_manual_ano_pick, filters.regex(r"^mano_pick#")), group=0)
     child_bot.add_handler(CallbackQueryHandler(english_only_reason_alert, filters.regex(r"^english_only_reason$")), group=0)
     child_bot.add_handler(CallbackQueryHandler(not_in_db_reason_alert, filters.regex(r"^not_in_db_reason$")), group=0)
