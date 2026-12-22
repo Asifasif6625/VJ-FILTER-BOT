@@ -1043,6 +1043,75 @@ async def load_group_reply_guard_cache():
     except Exception as e:
         logger.warning(f"Failed to load group reply guard cache: {e}")
 
+
+CHANNEL_DELIVERY_DEFAULT_ID = -1005641380494
+
+
+async def set_channel_ephemeral_delivery(enabled: bool, channel_id: int = None) -> bool:
+    """Persist Channel Ephemeral Delivery Mode (send Super/Normal files to channel visible only to requester)."""
+    val = bool(enabled)
+    cid = int(channel_id) if channel_id is not None else await get_channel_ephemeral_delivery_id()
+    await settings_col.update_one(
+        {"_id": "channel_ephemeral_delivery"},
+        {"$set": {"enabled": val, "channel_id": cid}},
+        upsert=True
+    )
+    try:
+        from utils import temp
+        temp.CHANNEL_EPHEMERAL_DELIVERY = val
+        temp.CHANNEL_EPHEMERAL_DELIVERY_ID = cid
+    except Exception:
+        pass
+    return val
+
+
+async def is_channel_ephemeral_delivery() -> bool:
+    """Return whether Channel Ephemeral Delivery Mode is enabled."""
+    try:
+        from utils import temp
+        if hasattr(temp, "CHANNEL_EPHEMERAL_DELIVERY") and temp.CHANNEL_EPHEMERAL_DELIVERY is not None:
+            return bool(temp.CHANNEL_EPHEMERAL_DELIVERY)
+    except Exception:
+        pass
+
+    doc = await settings_col.find_one({"_id": "channel_ephemeral_delivery"})
+    val = bool(doc.get("enabled", False)) if doc else False
+    cid = int(doc.get("channel_id", CHANNEL_DELIVERY_DEFAULT_ID)) if doc else CHANNEL_DELIVERY_DEFAULT_ID
+    try:
+        from utils import temp
+        temp.CHANNEL_EPHEMERAL_DELIVERY = val
+        temp.CHANNEL_EPHEMERAL_DELIVERY_ID = cid
+    except Exception:
+        pass
+    return val
+
+
+async def get_channel_ephemeral_delivery_id() -> int:
+    """Return the target channel ID for Channel Ephemeral Delivery (defaults to -1005641380494)."""
+    try:
+        from utils import temp
+        if hasattr(temp, "CHANNEL_EPHEMERAL_DELIVERY_ID") and temp.CHANNEL_EPHEMERAL_DELIVERY_ID:
+            return int(temp.CHANNEL_EPHEMERAL_DELIVERY_ID)
+    except Exception:
+        pass
+
+    doc = await settings_col.find_one({"_id": "channel_ephemeral_delivery"})
+    cid = int(doc.get("channel_id", CHANNEL_DELIVERY_DEFAULT_ID)) if doc else CHANNEL_DELIVERY_DEFAULT_ID
+    try:
+        from utils import temp
+        temp.CHANNEL_EPHEMERAL_DELIVERY_ID = cid
+    except Exception:
+        pass
+    return cid
+
+
+async def load_channel_ephemeral_delivery_cache():
+    """Preload channel ephemeral delivery setting into memory cache at startup."""
+    try:
+        await is_channel_ephemeral_delivery()
+    except Exception as e:
+        logger.warning(f"Failed to load channel ephemeral delivery cache: {e}")
+
 async def is_announcement_sent(announcement_key: str, filter_type: str = None, filter_id: str = None) -> bool:
     """Check if an announcement has already been sent for a series or movie."""
     key = str(announcement_key).strip()
