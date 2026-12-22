@@ -3053,10 +3053,11 @@ async def cmd_delthumbseries(client: Client, message: Message):
 # ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═ ═  
 
 
-def _build_series_main_menu_markup(is_ephem: bool, is_reply_guard: bool) -> InlineKeyboardMarkup:
-    """Build the /series management menu markup with Ephemeral Mode and Reply Guard toggles."""
+def _build_series_main_menu_markup(is_ephem: bool, is_reply_guard: bool, is_chan_deliv: bool = False) -> InlineKeyboardMarkup:
+    """Build the /series management menu markup with Ephemeral Mode, Reply Guard, and Channel Delivery toggles."""
     ephem_btn_text = "👁 Group Only Sender Can See: 🟢 ON" if is_ephem else "👁 Group Only Sender Can See: 🔴 OFF"
     guard_btn_text = "🛡 Block User Replies: 🟢 ON" if is_reply_guard else "🛡 Block User Replies: 🔴 OFF"
+    chan_btn_text = "📢 Channel Delivery (-1005641380494): 🟢 ON" if is_chan_deliv else "📢 Channel Delivery (-1005641380494): 🔴 OFF"
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("📝 Manual Adding", callback_data="sw#start_manual"),
@@ -3073,6 +3074,9 @@ def _build_series_main_menu_markup(is_ephem: bool, is_reply_guard: bool) -> Inli
         ],
         [
             InlineKeyboardButton(guard_btn_text, callback_data="sw#toggle_group_reply_guard")
+        ],
+        [
+            InlineKeyboardButton(chan_btn_text, callback_data="sw#toggle_channel_delivery")
         ]
     ])
 
@@ -3120,10 +3124,11 @@ async def cmd_series_menu(client: Client, message: Message):
     temp.AUTO_SERIES.pop(uid, None)
     temp.SERIES_WIZARD.pop(uid, None)
 
-    from database.series_db import is_group_ephemeral_mode, is_group_reply_guard
+    from database.series_db import is_group_ephemeral_mode, is_group_reply_guard, is_channel_ephemeral_delivery
     is_ephem = await is_group_ephemeral_mode()
     is_reply_guard = await is_group_reply_guard()
-    markup = _build_series_main_menu_markup(is_ephem, is_reply_guard)
+    is_chan_deliv = await is_channel_ephemeral_delivery()
+    markup = _build_series_main_menu_markup(is_ephem, is_reply_guard, is_chan_deliv)
     await message.reply_text(
         "🎬 <b>Series & Movie Management</b>\n\nChoose an option below to proceed:",
         reply_markup=markup,
@@ -7596,17 +7601,18 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
     chat_id = query.message.chat.id if query.message and query.message.chat else uid
 
     if data == "sw#toggle_group_ephemeral":
-        from database.series_db import is_group_ephemeral_mode, set_group_ephemeral_mode, is_group_reply_guard
+        from database.series_db import is_group_ephemeral_mode, set_group_ephemeral_mode, is_group_reply_guard, is_channel_ephemeral_delivery
         current = await is_group_ephemeral_mode()
         new_val = not current
         await set_group_ephemeral_mode(new_val)
         is_reply_guard = await is_group_reply_guard()
+        is_chan_deliv = await is_channel_ephemeral_delivery()
         status_str = "ENABLED (ON) 🟢" if new_val else "DISABLED (OFF) 🔴"
         try:
             await query.answer(f"👁 Group Only-Sender-Visible Mode is now {status_str}!", show_alert=True)
         except Exception:
             pass
-        markup = _build_series_main_menu_markup(new_val, is_reply_guard)
+        markup = _build_series_main_menu_markup(new_val, is_reply_guard, is_chan_deliv)
         try:
             await query.message.edit_reply_markup(reply_markup=markup)
         except Exception:
@@ -7614,17 +7620,37 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
         return
 
     if data == "sw#toggle_group_reply_guard":
-        from database.series_db import is_group_ephemeral_mode, is_group_reply_guard, set_group_reply_guard
+        from database.series_db import is_group_ephemeral_mode, is_group_reply_guard, set_group_reply_guard, is_channel_ephemeral_delivery
         current = await is_group_reply_guard()
         new_val = not current
         await set_group_reply_guard(new_val)
         is_ephem = await is_group_ephemeral_mode()
+        is_chan_deliv = await is_channel_ephemeral_delivery()
         status_str = "ENABLED (ON) 🟢" if new_val else "DISABLED (OFF) 🔴"
         try:
             await query.answer(f"🛡 Block User Replies is now {status_str}!", show_alert=True)
         except Exception:
             pass
-        markup = _build_series_main_menu_markup(is_ephem, new_val)
+        markup = _build_series_main_menu_markup(is_ephem, new_val, is_chan_deliv)
+        try:
+            await query.message.edit_reply_markup(reply_markup=markup)
+        except Exception:
+            pass
+        return
+
+    if data == "sw#toggle_channel_delivery":
+        from database.series_db import is_group_ephemeral_mode, is_group_reply_guard, is_channel_ephemeral_delivery, set_channel_ephemeral_delivery
+        current = await is_channel_ephemeral_delivery()
+        new_val = not current
+        await set_channel_ephemeral_delivery(new_val)
+        is_ephem = await is_group_ephemeral_mode()
+        is_reply_guard = await is_group_reply_guard()
+        status_str = "ENABLED (ON) 🟢" if new_val else "DISABLED (OFF) 🔴"
+        try:
+            await query.answer(f"📢 Channel Ephemeral Delivery (-1005641380494) is now {status_str}!", show_alert=True)
+        except Exception:
+            pass
+        markup = _build_series_main_menu_markup(is_ephem, is_reply_guard, new_val)
         try:
             await query.message.edit_reply_markup(reply_markup=markup)
         except Exception:
@@ -7640,10 +7666,11 @@ async def series_wizard_callback(client: Client, query: CallbackQuery):
         temp.AUTO_SERIES.pop(uid, None)
         temp.MOVIE_WIZARD.pop(uid, None)
         temp.SERIES_WIZARD.pop(uid, None)
-        from database.series_db import is_group_ephemeral_mode, is_group_reply_guard
+        from database.series_db import is_group_ephemeral_mode, is_group_reply_guard, is_channel_ephemeral_delivery
         is_ephem = await is_group_ephemeral_mode()
         is_reply_guard = await is_group_reply_guard()
-        markup = _build_series_main_menu_markup(is_ephem, is_reply_guard)
+        is_chan_deliv = await is_channel_ephemeral_delivery()
+        markup = _build_series_main_menu_markup(is_ephem, is_reply_guard, is_chan_deliv)
         return await _safe_edit_message(
             query.message,
             "🎬 <b>Series &amp; Movie Management</b>\n\nChoose an option below to proceed:",
@@ -10744,6 +10771,26 @@ async def ser_qual_callback(client: Client, query: CallbackQuery):
         await save_temp_request(req_key, req_data)
     except Exception:
         pass
+
+    # Channel Ephemeral Delivery Mode: send directly to configured channel (-1005641380494), visible only to requester
+    from database.series_db import is_channel_ephemeral_delivery
+    if await is_channel_ephemeral_delivery():
+        from utils import trigger_channel_ephemeral_delivery
+        await trigger_channel_ephemeral_delivery(
+            client=client,
+            query=query,
+            user_id=query.from_user.id,
+            files=files,
+            filter_type="series",
+            title=title,
+            year=str(series.get("year", "N/A")),
+            language=lang,
+            quality=qual,
+            season=season,
+            poster=series.get("poster"),
+            metadata=series,
+        )
+        return
 
     # Group Ephemeral Delivery: deliver all episode files directly inside the group visible ONLY to the sender
     from utils import should_use_group_ephemeral, send_ephemeral_fsub_prompt, deliver_super_files_ephemeral_in_group, is_delivery_in_progress, set_delivery_in_progress
