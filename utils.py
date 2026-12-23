@@ -5891,7 +5891,8 @@ async def send_ephemeral_group_message(
     caption: str = None,
     reply_markup=None,
     reply_to_message_id: int = None,
-    callback_query_id: str = None
+    callback_query_id: str = None,
+    allow_standard_fallback: bool = False
 ):
     """
     Send an ephemeral message ('Only visible to you') in a group using Telegram Bot API HTTP.
@@ -5941,38 +5942,57 @@ async def send_ephemeral_group_message(
     }))
 
     async with aiohttp.ClientSession() as session:
-        for method, is_photo, base_payload in attempts:
-            for mk_variant in ([styled_mk, plain_mk] if styled_mk else [None]):
-                for use_reply in ([True, False] if reply_to_message_id else [False]):
-                    payload = dict(base_payload)
-                    if mk_variant:
-                        payload["reply_markup"] = mk_variant
-                    if use_reply and reply_to_message_id:
-                        payload["reply_parameters"] = {"message_id": int(reply_to_message_id), "allow_sending_without_reply": True}
+        ephem_modes = [True, False] if allow_standard_fallback else [True]
+        for use_ephem in ephem_modes:
+            for method, is_photo, base_payload in attempts:
+                for mk_variant in ([styled_mk, plain_mk] if styled_mk else [None]):
+                    for use_reply in ([True, False] if reply_to_message_id else [False]):
+                        payload = dict(base_payload)
+                        if not use_ephem:
+                            payload.pop("ephemeral_message_parameters", None)
+                        if mk_variant:
+                            payload["reply_markup"] = mk_variant
+                        if use_reply and reply_to_message_id:
+                            payload["reply_parameters"] = {"message_id": int(reply_to_message_id), "allow_sending_without_reply": True}
 
-                    api_url = f"https://api.telegram.org/bot{bot_tok}/{method}"
-                    try:
-                        async with session.post(api_url, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                            res_json = await resp.json()
-                            if res_json.get("ok"):
-                                res_obj = res_json.get("result") or {}
-                                ephem_id = res_obj.get("ephemeral_message_id") or res_obj.get("message_id")
-                                if ephem_id:
-                                    return _register_ephemeral_message(client, cid, ephem_id, uid, is_photo, bot_tok)
-                            desc = str(res_json.get("description", ""))
-                            desc_low = desc.lower()
-                            logger.warning(f"[EPHEMERAL SEND FAILED] method={method} chat={cid} user={uid} desc={desc}")
-                            if use_reply and any(x in desc_low for x in ("reply", "message to be replied not found")):
-                                continue
-                            if mk_variant is styled_mk and any(x in desc_low for x in ("style", "reply_markup", "button")):
-                                break
-                            if any(x in desc_low for x in ("not enough rights", "not a member", "kicked", "forbidden", "chat not found", "ephemeral")):
-                                if "ephemeral" in desc_low or "administrator" in desc_low:
+                        api_url = f"https://api.telegram.org/bot{bot_tok}/{method}"
+                        try:
+                            async with session.post(api_url, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                                res_json = await resp.json()
+                                if res_json.get("ok"):
+                                    res_obj = res_json.get("result") or {}
+                                    ephem_id = res_obj.get("ephemeral_message_id") or res_obj.get("message_id")
+                                    if ephem_id:
+                                        if use_ephem:
+                                            return _register_ephemeral_message(client, cid, ephem_id, uid, is_photo, bot_tok)
+                                        class _StdChat:
+                                            def __init__(self, cid_):
+                                                self.id = cid_
+                                        class _StdMsg:
+                                            def __init__(self, cid_, mid_, is_p):
+                                                self.id = mid_
+                                                self.chat = _StdChat(cid_)
+                                                self.photo = bool(is_p)
+                                        return _StdMsg(cid, ephem_id, is_photo)
+                                desc = str(res_json.get("description", ""))
+                                desc_low = desc.lower()
+                                logger.warning(f"[EPHEMERAL SEND FAILED] method={method} ephem={use_ephem} chat={cid} user={uid} desc={desc}")
+                                if use_reply and any(x in desc_low for x in ("reply", "message to be replied not found")):
+                                    continue
+                                if mk_variant is styled_mk and any(x in desc_low for x in ("style", "reply_markup", "button")):
+                                    break
+                                if use_ephem and ("ephemeral" in desc_low or "administrator" in desc_low or "channel" in desc_low):
+                                    if allow_standard_fallback:
+                                        break
                                     return None
+                                break
+                        except Exception as ex:
+                            logger.warning(f"[EPHEMERAL SEND EXCEPTION] method={method} err={ex}")
                             break
-                    except Exception as ex:
-                        logger.warning(f"[EPHEMERAL SEND EXCEPTION] method={method} err={ex}")
-                        break
+                else:
+                    continue
+                if use_ephem and allow_standard_fallback:
+                    break
     return None
 
 
@@ -6246,7 +6266,8 @@ async def send_ephemeral_file_in_group(
     file_doc: dict | str,
     caption: str = "",
     callback_query_id: str = None,
-    auto_delete_delay: int = 240
+    auto_delete_delay: int = 240,
+    allow_standard_fallback: bool = False
 ) -> bool:
     """
     Send a media file (document/video/audio) inside a group as an ephemeral message
@@ -6273,14 +6294,15 @@ async def send_ephemeral_file_in_group(
     if callback_query_id:
         ephem_params["callback_query_id"] = str(callback_query_id)
 
-    async def _post_media(sess, api_method: str, media_field: str, fid_val: str) -> tuple[bool, str, int]:
+    async def _post_media(sess, api_method: str, media_field: str, fid_val: str, use_ephem: bool = True) -> tuple[bool, str, int]:
         payload = {
             "chat_id": int(chat_id),
             media_field: fid_val,
             "caption": str(caption or "")[:1024],
             "parse_mode": "HTML",
-            "ephemeral_message_parameters": ephem_params
         }
+        if use_ephem:
+            payload["ephemeral_message_parameters"] = ephem_params
         try:
             async with sess.post(f"https://api.telegram.org/bot{bot_tok}/{api_method}", json=payload, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 res_json = await resp.json()
@@ -6288,9 +6310,12 @@ async def send_ephemeral_file_in_group(
                     res_obj = res_json.get("result") or {}
                     ephem_id = res_obj.get("ephemeral_message_id") or res_obj.get("message_id")
                     if ephem_id:
-                        _register_ephemeral_message(client, int(chat_id), ephem_id, int(receiver_user_id), True, bot_tok)
-                        if auto_delete_delay and auto_delete_delay > 0:
-                            schedule_ephemeral_message_delete(client, int(chat_id), ephem_id, int(receiver_user_id), delay=auto_delete_delay)
+                        if use_ephem:
+                            _register_ephemeral_message(client, int(chat_id), ephem_id, int(receiver_user_id), True, bot_tok)
+                            if auto_delete_delay and auto_delete_delay > 0:
+                                schedule_ephemeral_message_delete(client, int(chat_id), ephem_id, int(receiver_user_id), delay=auto_delete_delay)
+                        elif auto_delete_delay and auto_delete_delay > 0:
+                            schedule_filter_message_delete(client, int(chat_id), ephem_id, delay=auto_delete_delay)
                     return True, "", 0
                 desc = str(res_json.get("description", ""))
                 retry_after = int((res_json.get("parameters") or {}).get("retry_after", 0) or 0)
@@ -6298,17 +6323,24 @@ async def send_ephemeral_file_in_group(
         except Exception as ex:
             return False, str(ex), 0
 
+    ephem_rejected = False
     async with aiohttp.ClientSession() as session:
         for fid_cand in fid_candidates:
             for _attempt in range(2):
-                ok, desc, retry_after = await _post_media(session, method, field, fid_cand)
+                ok, desc, retry_after = await _post_media(session, method, field, fid_cand, use_ephem=not ephem_rejected)
                 if ok:
                     return True
+                if allow_standard_fallback and not ephem_rejected and any(x in desc.lower() for x in ("ephemeral", "not supported", "channel")):
+                    ephem_rejected = True
+                    ok_std, desc_std, _ = await _post_media(session, method, field, fid_cand, use_ephem=False)
+                    if ok_std:
+                        return True
+                    desc = desc_std
                 if retry_after > 0:
                     await asyncio.sleep(min(retry_after + 1, 30))
                     continue
                 if method != "sendDocument" and "type" in desc.lower():
-                    ok2, desc2, _ = await _post_media(session, "sendDocument", "document", fid_cand)
+                    ok2, desc2, _ = await _post_media(session, "sendDocument", "document", fid_cand, use_ephem=not ephem_rejected)
                     if ok2:
                         return True
                 break
@@ -6322,16 +6354,21 @@ async def send_ephemeral_file_in_group(
         )
         if fresh_fid:
             m2, f2, _ = _detect_bot_api_media_method(fresh_fid, fname)
-            ok, desc, retry_after = await _post_media(session, m2, f2, fresh_fid)
+            ok, desc, retry_after = await _post_media(session, m2, f2, fresh_fid, use_ephem=not ephem_rejected)
             if ok:
                 return True
+            if allow_standard_fallback and not ephem_rejected and any(x in desc.lower() for x in ("ephemeral", "not supported", "channel")):
+                ephem_rejected = True
+                ok_std, _, _ = await _post_media(session, m2, f2, fresh_fid, use_ephem=False)
+                if ok_std:
+                    return True
             if retry_after > 0:
                 await asyncio.sleep(min(retry_after + 1, 30))
-                ok, _, _ = await _post_media(session, m2, f2, fresh_fid)
+                ok, _, _ = await _post_media(session, m2, f2, fresh_fid, use_ephem=not ephem_rejected)
                 if ok:
                     return True
             if m2 != "sendDocument":
-                ok2, _, _ = await _post_media(session, "sendDocument", "document", fresh_fid)
+                ok2, _, _ = await _post_media(session, "sendDocument", "document", fresh_fid, use_ephem=not ephem_rejected)
                 if ok2:
                     return True
 
@@ -6649,15 +6686,41 @@ async def trigger_channel_ephemeral_delivery(
         f"👇 <b>Click below to open the channel:</b>"
     )
     if query.message:
-        try:
-            sent_n = await query.message.reply_text(
-                notice_text,
-                reply_markup=markup,
-                parse_mode=enums.ParseMode.HTML,
-            )
-            if sent_n and getattr(sent_n, "chat", None) and getattr(sent_n, "id", None):
-                schedule_filter_message_delete(client, sent_n.chat.id, sent_n.id, delay=60)
-        except Exception:
+        q_cid = getattr(getattr(query.message, "chat", None), "id", None)
+        q_mid = getattr(query.message, "ephemeral_message_id", None) or getattr(query.message, "id", None)
+        edited = False
+        if q_cid and q_mid and (getattr(query.message, "ephemeral_message_id", None) or is_ephemeral_message(q_cid, q_mid)):
+            try:
+                edited = await edit_ephemeral_group_message(
+                    client=client,
+                    chat_id=q_cid,
+                    message_id=q_mid,
+                    receiver_user_id=user_id,
+                    text=notice_text,
+                    caption=notice_text,
+                    reply_markup=markup,
+                )
+            except Exception:
+                edited = False
+        if not edited:
+            try:
+                if getattr(query.message, "photo", None) or getattr(query.message, "caption", None):
+                    await query.message.edit_caption(caption=notice_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+                else:
+                    await query.message.edit_text(text=notice_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+                edited = True
+            except Exception:
+                try:
+                    await query.message.edit_reply_markup(reply_markup=markup)
+                    edited = True
+                except Exception:
+                    edited = False
+        if edited and q_cid and q_mid:
+            if is_ephemeral_message(q_cid, q_mid):
+                schedule_ephemeral_message_delete(client, q_cid, q_mid, user_id, delay=180)
+            else:
+                schedule_filter_message_delete(client, q_cid, q_mid, delay=180 if int(q_cid) < 0 else 600)
+        elif not edited:
             try:
                 await client.send_message(
                     chat_id=user_id,
@@ -6746,8 +6809,9 @@ async def send_ephemeral_channel_sticker(
     receiver_user_id: int,
     sticker_id: str = CHANNEL_REQUESTER_STICKER_ID,
     auto_delete_delay: int = CHANNEL_EPHEMERAL_DELETE_DELAY,
+    allow_standard_fallback: bool = True,
 ):
-    """Send an ephemeral sticker ('Only visible to you') in the target channel."""
+    """Send an ephemeral sticker ('Only visible to you') in the target channel, falling back to standard sticker if ephemeral is unsupported."""
     import aiohttp
 
     bot_tok = _get_ephemeral_bot_token(client)
@@ -6756,29 +6820,35 @@ async def send_ephemeral_channel_sticker(
 
     cid = int(chat_id)
     uid = int(receiver_user_id)
-    payload = {
-        "chat_id": cid,
-        "sticker": str(sticker_id),
-        "ephemeral_message_parameters": {"receiver_user_id": uid},
-    }
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                f"https://api.telegram.org/bot{bot_tok}/sendSticker",
-                json=payload,
-                timeout=aiohttp.ClientTimeout(total=15)
-            ) as resp:
-                res_json = await resp.json()
-        if res_json.get("ok"):
-            res_obj = res_json.get("result") or {}
-            ephem_id = res_obj.get("ephemeral_message_id") or res_obj.get("message_id")
-            if ephem_id:
-                msg_obj = _register_ephemeral_message(client, cid, ephem_id, uid, False, bot_tok)
-                if auto_delete_delay and auto_delete_delay > 0:
-                    schedule_ephemeral_message_delete(client, cid, ephem_id, uid, delay=auto_delete_delay)
-                return msg_obj
-    except Exception as se:
-        logger.warning(f"[EPHEMERAL STICKER ERROR] chat={cid} user={uid} err={se}")
+    for use_ephem in ([True, False] if allow_standard_fallback else [True]):
+        payload = {
+            "chat_id": cid,
+            "sticker": str(sticker_id),
+        }
+        if use_ephem:
+            payload["ephemeral_message_parameters"] = {"receiver_user_id": uid}
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"https://api.telegram.org/bot{bot_tok}/sendSticker",
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=15)
+                ) as resp:
+                    res_json = await resp.json()
+            if res_json.get("ok"):
+                res_obj = res_json.get("result") or {}
+                ephem_id = res_obj.get("ephemeral_message_id") or res_obj.get("message_id")
+                if ephem_id:
+                    if use_ephem:
+                        msg_obj = _register_ephemeral_message(client, cid, ephem_id, uid, False, bot_tok)
+                        if auto_delete_delay and auto_delete_delay > 0:
+                            schedule_ephemeral_message_delete(client, cid, ephem_id, uid, delay=auto_delete_delay)
+                        return msg_obj
+                    if auto_delete_delay and auto_delete_delay > 0:
+                        schedule_filter_message_delete(client, cid, ephem_id, delay=auto_delete_delay)
+                    return True
+        except Exception as se:
+            logger.warning(f"[EPHEMERAL STICKER ERROR] ephem={use_ephem} chat={cid} user={uid} err={se}")
     return None
 
 
@@ -6943,9 +7013,13 @@ async def deliver_files_to_ephemeral_channel(
         caption=details_caption,
         text=details_caption,
         callback_query_id=callback_query_id,
+        allow_standard_fallback=True,
     )
     if det_msg and getattr(det_msg, "id", None):
-        schedule_ephemeral_message_delete(client, cid, det_msg.id, uid, delay=del_delay)
+        if is_ephemeral_message(cid, det_msg.id):
+            schedule_ephemeral_message_delete(client, cid, det_msg.id, uid, delay=del_delay)
+        else:
+            schedule_filter_message_delete(client, cid, det_msg.id, delay=del_delay)
 
     # 3. Send & pin Stop Files control message during delivery; unpin & delete when finished
     if not hasattr(temp, "CHANNEL_DELIVERY_SESSIONS"):
@@ -6974,6 +7048,7 @@ async def deliver_files_to_ephemeral_channel(
         receiver_user_id=uid,
         text=_ctrl_text(0, total_files),
         reply_markup=stop_markup,
+        allow_standard_fallback=True,
     )
     ctrl_mid = getattr(ctrl_msg, "id", None) if ctrl_msg else None
     is_pinned = False
@@ -7033,20 +7108,30 @@ async def deliver_files_to_ephemeral_channel(
                 file_doc=fdoc,
                 caption=cap,
                 auto_delete_delay=del_delay,
+                allow_standard_fallback=True,
             )
             if ok:
                 delivered += 1
 
             if ctrl_mid and (idx == total_files or idx % 2 == 0 or total_files <= 5):
                 try:
-                    await edit_ephemeral_group_message(
-                        client=client,
-                        chat_id=cid,
-                        message_id=ctrl_mid,
-                        receiver_user_id=uid,
-                        text=_ctrl_text(idx, total_files),
-                        reply_markup=stop_markup,
-                    )
+                    if is_ephemeral_message(cid, ctrl_mid):
+                        await edit_ephemeral_group_message(
+                            client=client,
+                            chat_id=cid,
+                            message_id=ctrl_mid,
+                            receiver_user_id=uid,
+                            text=_ctrl_text(idx, total_files),
+                            reply_markup=stop_markup,
+                        )
+                    elif client:
+                        await client.edit_message_text(
+                            chat_id=cid,
+                            message_id=ctrl_mid,
+                            text=_ctrl_text(idx, total_files),
+                            reply_markup=stop_markup,
+                            parse_mode=enums.ParseMode.HTML,
+                        )
                 except Exception:
                     pass
             await asyncio.sleep(0.25)
@@ -7059,7 +7144,10 @@ async def deliver_files_to_ephemeral_channel(
                 except Exception:
                     pass
             try:
-                await delete_ephemeral_group_message(client, cid, ctrl_mid, receiver_user_id=uid)
+                if is_ephemeral_message(cid, ctrl_mid):
+                    await delete_ephemeral_group_message(client, cid, ctrl_mid, receiver_user_id=uid)
+                elif client:
+                    await client.delete_messages(cid, ctrl_mid)
             except Exception:
                 pass
 
@@ -7160,15 +7248,41 @@ async def trigger_channel_ephemeral_delivery(
         f"👇 <b>Click below to open the channel:</b>"
     )
     if query.message:
-        try:
-            sent_n = await query.message.reply_text(
-                notice_text,
-                reply_markup=markup,
-                parse_mode=enums.ParseMode.HTML,
-            )
-            if sent_n and getattr(sent_n, "chat", None) and getattr(sent_n, "id", None):
-                schedule_filter_message_delete(client, sent_n.chat.id, sent_n.id, delay=60)
-        except Exception:
+        q_cid = getattr(getattr(query.message, "chat", None), "id", None)
+        q_mid = getattr(query.message, "ephemeral_message_id", None) or getattr(query.message, "id", None)
+        edited = False
+        if q_cid and q_mid and (getattr(query.message, "ephemeral_message_id", None) or is_ephemeral_message(q_cid, q_mid)):
+            try:
+                edited = await edit_ephemeral_group_message(
+                    client=client,
+                    chat_id=q_cid,
+                    message_id=q_mid,
+                    receiver_user_id=user_id,
+                    text=notice_text,
+                    caption=notice_text,
+                    reply_markup=markup,
+                )
+            except Exception:
+                edited = False
+        if not edited:
+            try:
+                if getattr(query.message, "photo", None) or getattr(query.message, "caption", None):
+                    await query.message.edit_caption(caption=notice_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+                else:
+                    await query.message.edit_text(text=notice_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+                edited = True
+            except Exception:
+                try:
+                    await query.message.edit_reply_markup(reply_markup=markup)
+                    edited = True
+                except Exception:
+                    edited = False
+        if edited and q_cid and q_mid:
+            if is_ephemeral_message(q_cid, q_mid):
+                schedule_ephemeral_message_delete(client, q_cid, q_mid, user_id, delay=180)
+            else:
+                schedule_filter_message_delete(client, q_cid, q_mid, delay=180 if int(q_cid) < 0 else 600)
+        elif not edited:
             try:
                 await client.send_message(
                     chat_id=user_id,
