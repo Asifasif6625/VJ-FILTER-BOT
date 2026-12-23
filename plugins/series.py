@@ -9693,7 +9693,8 @@ async def _deliver_super_card_message(
 
         try:
             edited = False
-            if posters_to_try and getattr(reply_msg, "photo", None):
+            has_photo = bool(getattr(reply_msg, "photo", None))
+            if posters_to_try and has_photo:
                 for p_cand in posters_to_try:
                     try:
                         await reply_msg.edit_media(
@@ -9704,8 +9705,14 @@ async def _deliver_super_card_message(
                         break
                     except Exception as me:
                         logger.warning(f"[EDIT MEDIA FAILED for {p_cand}] {me}")
-            if not edited:
-                if getattr(reply_msg, "photo", None) or getattr(reply_msg, "caption", None):
+            if not edited and posters_to_try and not has_photo:
+                try:
+                    await reply_msg.delete()
+                except Exception:
+                    pass
+                reply_msg = None
+            elif not edited:
+                if has_photo or getattr(reply_msg, "caption", None):
                     try:
                         await reply_msg.edit_caption(caption=caption_text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
                         edited = True
